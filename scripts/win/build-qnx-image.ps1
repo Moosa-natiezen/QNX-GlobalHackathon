@@ -105,6 +105,17 @@ function Get-NormalizedPath {
     return ([System.IO.Path]::GetFullPath($Path)).TrimEnd('\', '/')
 }
 
+# mkqnximage's option parser is POSIX getopt(): a Windows backslash is consumed
+# as an escape character, so '--ssh-ident=C:\Users\HP\.ssh\id_ed25519.pub'
+# arrives as 'C:UsersHP.sshid_ed25519.pub' and the build dies with
+# "--ssh-ident refers to non-existent file". Every path handed to mkqnximage
+# goes through this first; PowerShell cmdlets keep native Windows paths.
+function ConvertTo-MkqnximagePath {
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { return $Path }
+    return ($Path -replace '\\', '/')
+}
+
 function Get-UserProfilePath {
     if ($env:USERPROFILE) { return $env:USERPROFILE }
     $profile = [Environment]::GetFolderPath('UserProfile')
@@ -294,7 +305,9 @@ if ($DryRun) {
 }
 
 # --- 5. Build --------------------------------------------------------------
-$mkqnxArgs = @('--type=qemu', '--arch=x86_64', "--ssh-ident=$SshIdent", '--build')
+# --ssh-ident is the only path-bearing flag this script passes, and it must use
+# forward slashes: see ConvertTo-MkqnximagePath.
+$mkqnxArgs = @('--type=qemu', '--arch=x86_64', ('--ssh-ident={0}' -f (ConvertTo-MkqnximagePath $SshIdent)), '--build')
 
 if ($DryRun) {
     Write-Dry "cd `"$VmDir`""
