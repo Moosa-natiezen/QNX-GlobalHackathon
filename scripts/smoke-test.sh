@@ -12,8 +12,11 @@
 #   5. boot scripts/run-qemu.sh headless on a FIFO (/tmp/qnx-serial.in) with the
 #      serial console logged to /tmp/qnx-serial.log, wait for 'Startup complete'
 #      (a '#' on its own appears mid-boot, before the root shell is ready)
-#   6. in the guest: create host keys if missing, write a UsePAM no sshd_config,
-#      start /system/bin/sshd -f /data/home/root/sshd_config
+#   6. in the guest: generate a writable Ed25519 host key in /data/home/root
+#      (/etc/ssh does not exist and /system/etc/ssh is read-only, so
+#      `ssh-keygen -A` cannot work), write a UsePAM no sshd_config whose HostKey
+#      points at that key, then start
+#      /system/bin/sshd -f /data/home/root/sshd_config and echo sshd_rc=$?
 #   7. pipe build/hello_qnx over ssh (no scp -O / sftp-server dependency), then
 #      chmod +x and run it, printing the guest's output
 #
@@ -249,10 +252,17 @@ fi
 
 # --- 6. sshd in the guest --------------------------------------------------
 step "start sshd in the guest without PAM"
+# /etc/ssh does not exist on the QNX 8.0 target and /system/etc/ssh is
+# read-only, so `ssh-keygen -A` fails with "Could not save your private key in
+# /etc/ssh/...: No such file or directory". Generate the host key in the
+# writable /data/home/root instead and point sshd at it explicitly — otherwise
+# it falls back to the read-only /system/etc/ssh paths and dies with
+# "Memory fault (core dumped)".
 _guest_cmds=(
-    '[ -f /system/etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A'
-    "sed 's/UsePAM yes/UsePAM no/' /system/etc/ssh/sshd_config > /data/home/root/sshd_config"
-    '/system/bin/sshd -f /data/home/root/sshd_config'
+    '[ -f /data/home/root/ssh_host_ed25519_key ] || ssh-keygen -t ed25519 -N "" -f /data/home/root/ssh_host_ed25519_key'
+    "grep -v -i -E '^[[:space:]]*(UsePAM|HostKey|PubkeyAuthentication|StrictModes)[[:space:]]' /system/etc/ssh/sshd_config > /data/home/root/sshd_config"
+    "printf 'UsePAM no\nHostKey /data/home/root/ssh_host_ed25519_key\nPubkeyAuthentication yes\nStrictModes no\n' >> /data/home/root/sshd_config"
+    '/system/bin/sshd -f /data/home/root/sshd_config; echo "sshd_rc=$?"'
 )
 if [ "$DRY_RUN" -eq 1 ]; then
     for _c in "${_guest_cmds[@]}"; do
@@ -266,8 +276,8 @@ else
         info "guest> $_c"
         printf '%s\n' "$_c" >&3
         case "$_c" in
-            # ssh-keygen -A is slow under TCG; sshd must not start before the
-            # host keys exist or it exits and port 22 never opens.
+            # ssh-keygen is slow under TCG; sshd must not start before the host
+            # key exists or it exits and port 22 never opens.
             *ssh-keygen*) sleep 1.5 ;;
             *) sleep 0.3 ;;
         esac

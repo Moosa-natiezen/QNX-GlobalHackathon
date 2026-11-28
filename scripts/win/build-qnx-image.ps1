@@ -453,13 +453,19 @@ Write-Host @"
 
 2) On the serial console (tcp:127.0.0.1:4444, or the QEMU window) start sshd
    WITHOUT PAM. The stock QNX 8.0 sshd aborts on startup when PAM is enabled,
-   so derive a patched config:
+   and it needs host keys in a writable place: /etc/ssh does not exist and
+   /system/etc/ssh is read-only, so 'ssh-keygen -A' fails with "Could not save
+   your private key in /etc/ssh/ssh_host_..._key: No such file or directory"
+   and sshd then dies with "Memory fault (core dumped)". Put the key in
+   /data/home/root and point HostKey at it:
 
-     sed 's/UsePAM yes/UsePAM no/' /system/etc/ssh/sshd_config > /data/home/root/sshd_config
-     /system/bin/sshd -f /data/home/root/sshd_config
+     [ -f /data/home/root/ssh_host_ed25519_key ] || ssh-keygen -t ed25519 -N "" -f /data/home/root/ssh_host_ed25519_key
+     grep -v -i -E '^[[:space:]]*(UsePAM|HostKey|PubkeyAuthentication|StrictModes)[[:space:]]' /system/etc/ssh/sshd_config > /data/home/root/sshd_config
+     printf 'UsePAM no\nHostKey /data/home/root/ssh_host_ed25519_key\nPubkeyAuthentication yes\nStrictModes no\n' >> /data/home/root/sshd_config
+     /system/bin/sshd -f /data/home/root/sshd_config; echo "sshd_rc=`$?"
 
-   sshd lives at /system/bin/sshd, not /usr/sbin/sshd. If it reports missing
-   host keys, generate them first with ssh-keygen -A.
+   sshd lives at /system/bin/sshd, not /usr/sbin/sshd. ssh-keygen lives at
+   /system/bin/ssh-keygen.
 
 3) From Windows:
      ssh -p 2222 root@localhost
