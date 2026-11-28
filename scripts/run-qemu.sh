@@ -8,6 +8,10 @@
 #   scp  -P 2222 build/hello_qnx root@localhost:/tmp/
 #   http://localhost:8000/           (guest app port)
 #
+# build/payload.tar (make package) is attached as a second raw IDE disk, so an
+# interactive session can refresh the binary without ssh:
+#   tar -xf /dev/hd1 -C /data/home/root && chmod +x /data/home/root/hello_qnx
+#
 # Configuration (environment or flags):
 #   QNX_IMAGE_PATH  QNX 8.0 target image (.img/.vmdk/.qcow2/.ifs) [auto-detected]
 #   QNX_RAM         2048M
@@ -16,13 +20,15 @@
 #   HEADLESS        1  (0 = open a graphical window)
 #   QNX_SSH_PORT    2222
 #   QNX_APP_PORT    8000
+#   QNX_PAYLOAD     build/payload.tar  (empty = attach no payload drive)
 #   QNX_EXTRA_ARGS  extra arguments appended verbatim to the qemu command
 #
 #   -i|--image PATH   --ram SIZE   --cpus N   --cpu MODEL   --ssh-port P
-#   --app-port P   --gui | --headless | -n|--dry-run | -h|--help
+#   --app-port P   --payload PATH | --no-payload
+#   --gui | --headless | -n|--dry-run | -h|--help
 #
 # Exit codes: 0 ok | 2 bad usage | 3 target image missing | 4 QEMU missing
-#             5 unsupported image format
+#             5 unsupported image format | 6 payload tar missing
 # ---------------------------------------------------------------------------
 set -o pipefail
 
@@ -34,11 +40,13 @@ HEADLESS="${HEADLESS:-1}"
 QNX_SSH_PORT="${QNX_SSH_PORT:-2222}"
 QNX_APP_PORT="${QNX_APP_PORT:-8000}"
 QNX_EXTRA_ARGS="${QNX_EXTRA_ARGS:-}"
+QNX_PAYLOAD="${QNX_PAYLOAD:-}"
+PAYLOAD_SET=0
 DRY_RUN=0
 
 die() { local code="$1"; shift; printf 'error: %s\n' "$*" >&2; exit "$code"; }
 
-usage() { sed -n '3,26p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,31p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -48,6 +56,8 @@ while [ $# -gt 0 ]; do
         --cpu)          [ $# -ge 2 ] || die 2 "--cpu needs a model"; QNX_QEMU_CPU="$2"; shift 2 ;;
         --ssh-port)     [ $# -ge 2 ] || die 2 "--ssh-port needs a port"; QNX_SSH_PORT="$2"; shift 2 ;;
         --app-port)     [ $# -ge 2 ] || die 2 "--app-port needs a port"; QNX_APP_PORT="$2"; shift 2 ;;
+        --payload)      [ $# -ge 2 ] || die 2 "--payload needs a path"; QNX_PAYLOAD="$2"; PAYLOAD_SET=1; shift 2 ;;
+        --no-payload)   QNX_PAYLOAD=""; PAYLOAD_SET=1; shift ;;
         --gui|--headful) HEADLESS=0; shift ;;
         --headless)     HEADLESS=1; shift ;;
         -n|--dry-run)   DRY_RUN=1; shift ;;
@@ -58,6 +68,23 @@ done
 
 # --- locate the target image ----------------------------------------------
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)"
+
+# --- payload drive ---------------------------------------------------------
+# build/payload.tar ships hello_qnx to the guest on a second raw IDE disk. It is
+# attached whenever it exists, so `make package` + a fresh run-qemu is enough to
+# update the binary; --payload PATH / QNX_PAYLOAD point elsewhere and
+# --no-payload (or QNX_PAYLOAD="") attach nothing.
+PAYLOAD_DRIVE=""
+if [ "$PAYLOAD_SET" -eq 0 ] && [ -z "$QNX_PAYLOAD" ]; then
+    QNX_PAYLOAD="$REPO_ROOT/build/payload.tar"
+fi
+if [ -n "$QNX_PAYLOAD" ]; then
+    if [ -f "$QNX_PAYLOAD" ]; then
+        PAYLOAD_DRIVE="$(cd "$(dirname "$QNX_PAYLOAD")" && pwd)/$(basename "$QNX_PAYLOAD")"
+    elif [ "$PAYLOAD_SET" -eq 1 ]; then
+        die 6 "payload tar not found: $QNX_PAYLOAD"
+    fi
+fi
 
 find_image() {
     [ -n "$QNX_IMAGE_PATH" ] && [ -f "$QNX_IMAGE_PATH" ] && { printf '%s\n' "$QNX_IMAGE_PATH"; return 0; }
@@ -154,6 +181,11 @@ else
     args+=(-drive "file=${QNX_IMAGE_PATH},format=raw,if=ide,index=0")
 fi
 
+# Second raw IDE disk: index=1 -> /dev/hd1 in the guest.
+if [ -n "$PAYLOAD_DRIVE" ]; then
+    args+=(-drive "file=${PAYLOAD_DRIVE},format=raw,if=ide,index=1")
+fi
+
 if [ "$HEADLESS" -eq 1 ]; then
     args+=(-nographic)
 else
@@ -183,6 +215,9 @@ printf '   image : %s\n' "$QNX_IMAGE_PATH"
 printf '   ram   : %s   cpus: %s   cpu: %s   headless: %s\n' "$QNX_RAM" "$QNX_CPUS" "$QNX_QEMU_CPU" "$HEADLESS"
 printf '   ssh   : ssh -p %s root@localhost\n' "$QNX_SSH_PORT"
 printf '   app   : http://localhost:%s/\n' "$QNX_APP_PORT"
+if [ -n "$PAYLOAD_DRIVE" ]; then
+    printf '   payload: %s (guest /dev/hd1)\n' "${PAYLOAD_DRIVE#$REPO_ROOT/}"
+fi
 printf '   quit  : Ctrl-A then X\n\n'
 
 exec "$QEMU" "${args[@]}"

@@ -1,5 +1,5 @@
 /*
- * src/hello_qnx.c — QNX Neutrino RTOS 8.0 smoke test.
+ * src/hello_qnx.c -- QNX Neutrino RTOS 8.0 smoke test.
  *
  * Purpose: prove the QNX SDP 8.0 cross-toolchain produces a binary that really
  * runs on QNX, before any project feature is written.
@@ -9,7 +9,7 @@
  *   - QNX-specific build facts from <sys/neutrino.h>,
  *   - the resolution of the POSIX clocks exposed by the QNX kernel.
  *
- * Build (QNX cross-compile — a host glibc build is rejected on purpose):
+ * Build (QNX cross-compile -- a host glibc build is rejected on purpose):
  *   source scripts/verify-env.sh
  *   make                    # -> build/hello_qnx
  *   # or
@@ -61,7 +61,7 @@ int main(void)
     struct utsname u;
     int failures = 0;
 
-    printf("hello_qnx — QNX SDP 8.0 smoke test\n");
+    printf("hello_qnx -- QNX SDP 8.0 smoke test\n");
     printf("---------------------------------\n");
 
     /* --- OS identity ---------------------------------------------------- */
@@ -100,7 +100,7 @@ int main(void)
         printf("\nwarning: expected a 64-bit target (sizeof(void*) == 8)\n");
     }
 
-    printf("\nRESULT: %s\n", failures == 0 ? "OK — QNX 8.0 runtime reachable"
-                                           : "FAILED — see clock errors above");
+    printf("\nRESULT: %s\n", failures == 0 ? "OK -- QNX 8.0 runtime reachable"
+                                           : "FAILED -- see clock errors above");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -131,7 +131,6 @@ esac
 
 # The payload rides into the guest as a second raw IDE disk: index=1 -> /dev/hd1.
 PAYLOAD="build/payload.tar"
-PAYLOAD_DRIVE="file=$PAYLOAD,format=raw,if=ide,index=1"
 
 printf '== QNX 8.0 end-to-end smoke test ==\n'
 info "repo:   $REPO_ROOT"
@@ -223,19 +222,19 @@ export QNX_IMAGE_PATH="$IMAGE"
 
 # --- 5. boot ---------------------------------------------------------------
 step "boot QEMU headless (serial console -> $SERIAL_LOG)"
-# run-qemu.sh appends QNX_EXTRA_ARGS to the qemu command line verbatim, which is
-# how the payload drive gets attached without changing run-qemu.sh itself.
-PAYLOAD_EXTRA_ARGS="-drive $PAYLOAD_DRIVE"
+# run-qemu.sh attaches build/payload.tar itself as a second raw IDE disk
+# (-drive ...,format=raw,if=ide,index=1 -> /dev/hd1) whenever the file exists,
+# so it is deliberately not repeated here.
 if [ "$DRY_RUN" -eq 1 ]; then
     dry "rm -f $SERIAL_IN $SERIAL_LOG && mkfifo $SERIAL_IN"
-    dry "QNX_EXTRA_ARGS=\"$PAYLOAD_EXTRA_ARGS\" ./scripts/run-qemu.sh < $SERIAL_IN > $SERIAL_LOG 2>&1 &   # pid -> $PID_FILE"
+    dry "./scripts/run-qemu.sh < $SERIAL_IN > $SERIAL_LOG 2>&1 &   # pid -> $PID_FILE; payload: $PAYLOAD (guest /dev/hd1)"
     dry "exec 3<>$SERIAL_IN   # read-write open: never blocks, never sends EOF"
     dry "wait up to ${TIMEOUT}s for 'Startup complete' in $SERIAL_LOG"
     dry "send newline and wait 1000 ms for the root shell prompt"
 else
     rm -f "$SERIAL_IN" "$SERIAL_LOG"
     mkfifo "$SERIAL_IN" || die 7 "could not create the serial FIFO $SERIAL_IN"
-    QNX_EXTRA_ARGS="$PAYLOAD_EXTRA_ARGS" ./scripts/run-qemu.sh < "$SERIAL_IN" > "$SERIAL_LOG" 2>&1 &
+    ./scripts/run-qemu.sh < "$SERIAL_IN" > "$SERIAL_LOG" 2>&1 &
     QEMU_PID=$!
     printf '%s\n' "$QEMU_PID" > "$PID_FILE"
     info "QEMU pid $QEMU_PID"

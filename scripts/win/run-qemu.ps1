@@ -46,6 +46,15 @@
 .PARAMETER AppPort
     Host port forwarded to guest :8000. Default 8000.
 
+.PARAMETER Payload
+    Tar file attached as a second raw IDE disk (index=1 -> /dev/hd1 in the
+    guest). Default $env:QNX_PAYLOAD, else <repo>\build\payload.tar when it
+    exists - `make package` writes that file. Pass -Payload to point at another
+    tar (it must exist).
+
+.PARAMETER NoPayload
+    Attach no payload drive at all.
+
 .PARAMETER ExtraArgs
     Extra arguments appended verbatim to the QEMU command line.
 
@@ -60,7 +69,7 @@
 
 .NOTES
     Exit codes: 0 ok | 2 bad usage | 3 target image missing | 4 QEMU missing
-                5 unsupported image format
+                5 unsupported image format | 6 payload tar missing
 #>
 [CmdletBinding()]
 param(
@@ -72,6 +81,8 @@ param(
     [int]$SerialPort = 4444,
     [int]$SshPort = 2222,
     [int]$AppPort = 8000,
+    [string]$Payload,
+    [switch]$NoPayload,
     [string]$ExtraArgs,
     [switch]$DryRun
 )
@@ -162,6 +173,41 @@ QNX 8.0 Quick Start Target Image. Disk images are never committed.
     }
 }
 
+# --- payload drive ---------------------------------------------------------
+# build\payload.tar (make package) ships hello_qnx to the guest on a second raw
+# IDE disk, so an interactive session can refresh the binary without ssh:
+#   tar -xf /dev/hd1 -C /data/home/root && chmod +x /data/home/root/hello_qnx
+# It is attached whenever it exists; -Payload PATH / $env:QNX_PAYLOAD point
+# elsewhere and -NoPayload attaches nothing.
+$PayloadGiven = $PSBoundParameters.ContainsKey('Payload')
+if ($NoPayload) {
+    $Payload = ''
+} elseif (-not $Payload) {
+    if ($env:QNX_PAYLOAD) {
+        $Payload = $env:QNX_PAYLOAD
+        $PayloadGiven = $true
+    } else {
+        $Payload = Join-Path $RepoRoot 'build\payload.tar'
+    }
+}
+
+$PayloadDrive = $null
+if ($Payload) {
+    if (Test-Path -LiteralPath $Payload -PathType Leaf) {
+        # Forward slashes: this string is handed to QEMU verbatim.
+        $PayloadDrive = (Resolve-Path -LiteralPath $Payload).Path -replace '\\', '/'
+    } elseif ($PayloadGiven) {
+        Stop-WithError 6 ("payload tar not found: {0}" -f $Payload)
+    }
+}
+
+$RepoPrefix = ($RepoRoot -replace '\\', '/') + '/'
+$PayloadLabel = if ($PayloadDrive -and $PayloadDrive.StartsWith($RepoPrefix)) {
+    $PayloadDrive.Substring($RepoPrefix.Length)
+} else {
+    $PayloadDrive
+}
+
 # --- build the command -----------------------------------------------------
 $format = 'raw'
 if (-not $MissingImage) {
@@ -194,6 +240,12 @@ if ($format -eq 'kernel') {
     $arguments.Add("file=$Image,format=$format,if=ide,index=0")
 }
 
+if ($PayloadDrive) {
+    # Second raw IDE disk: index=1 -> /dev/hd1 in the guest.
+    $arguments.Add('-drive')
+    $arguments.Add("file=$PayloadDrive,format=raw,if=ide,index=1")
+}
+
 if ($Headless) {
     $arguments.Add('-display'); $arguments.Add('none')
     $arguments.Add('-serial');  $arguments.Add("tcp:127.0.0.1:$SerialPort,server,nowait")
@@ -221,6 +273,9 @@ Write-Host ("   image : {0}" -f $Image)
 Write-Host ("   ram   : {0}   cpus: {1}   cpu: {2}   headless: {3}" -f $Ram, $Cpus, $Cpu, [bool]$Headless)
 Write-Host ("   ssh   : ssh -p {0} root@localhost" -f $SshPort)
 Write-Host ("   app   : http://localhost:{0}/" -f $AppPort)
+if ($PayloadDrive) {
+    Write-Host ("   payload: {0} (guest /dev/hd1)" -f $PayloadLabel)
+}
 if ($Headless) {
     Write-Host ("   serial: tcp:127.0.0.1:{0}" -f $SerialPort)
 } else {

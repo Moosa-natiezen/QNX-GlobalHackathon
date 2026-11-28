@@ -4,6 +4,7 @@
 # Linux / macOS / WSL (sh):
 #   source scripts/verify-env.sh     # exports QNX_HOST / QNX_TARGET / PATH
 #   make                             # -> build/hello_qnx  (QNX x86_64 ELF)
+#   make package                     # -> build/payload.tar (guest /dev/hd1)
 #   make clean
 #
 # Native Windows (QNX SDP 8.0 for Windows + GNU make.exe):
@@ -26,6 +27,7 @@
 QNX_ARCH ?= gcc_ntox86_64
 BUILD_DIR ?= build
 TARGET    ?= $(BUILD_DIR)/hello_qnx
+PAYLOAD   ?= $(BUILD_DIR)/payload.tar
 SRC       ?= src/hello_qnx.c
 
 # Make predefines CC=cc, so only replace that default (never a user override).
@@ -77,7 +79,7 @@ CHECK_TOOL   = where $(CC) >nul 2>&1 || (echo error: '$(CC)' is not in PATH - QN
 SHOW_BINARY  = where file >nul 2>&1 && file "$(TARGET)" || echo [INFO] 'file' is not in PATH - inspect with: $(OBJDUMP) -p "$(TARGET)"
 endif
 
-.PHONY: all clean check-env verify
+.PHONY: all clean check-env verify package
 all: check-env $(TARGET)
 
 # $(info ...) prints without starting a shell, so the summary is byte-identical
@@ -95,6 +97,14 @@ $(TARGET): $(SRC) | $(BUILD_DIR)
 
 $(BUILD_DIR):
 	@$(MKDIR_BUILD)
+
+# Package the binary as a tar so run-qemu.sh / run-qemu.ps1 can attach it as a
+# second raw IDE disk (/dev/hd1 in the guest). tar.exe ships in System32 on
+# Windows 10/11, so this single recipe is valid under /usr/bin/sh and cmd.exe
+# alike - no shell-specific fragment needed.
+package: all
+	@tar -cf "$(PAYLOAD)" -C "$(BUILD_DIR)" $(notdir $(TARGET))
+	@echo packaged: $(PAYLOAD)
 
 # Re-check the produced binary really is a QNX Neutrino ELF.
 ifeq ($(POSIX_SH),1)
