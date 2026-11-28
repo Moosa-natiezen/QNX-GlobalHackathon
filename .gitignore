@@ -1,0 +1,122 @@
+# ---------------------------------------------------------------------------
+# QNX Global Hackathon — ignore rules
+# Never loosen these to commit a build artifact, VM image, or license key.
+# ---------------------------------------------------------------------------
+
+# --- Build output -----------------------------------------------------------
+build/
+out/
+output/
+bin/
+obj/
+dist/
+target/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+*.mk.tmp
+
+# Compiled objects / libraries / binaries
+*.o
+*.obj
+*.lo
+*.a
+*.so
+*.so.*
+*.dylib
+*.exe
+*.elf
+*.d
+*.pdb
+*.gch
+*.pch
+*.map
+*.su
+
+# QNX build products (generated images / listings — note: hand-written
+# QNX *.build image files are SOURCE and stay tracked)
+*.ifs
+*.efi
+*.sym
+*.nm
+*.lst
+*.use
+.generated/
+
+# --- QEMU / VM disk images (never commit) -----------------------------------
+*.vmdk
+*.qcow2
+*.qcow
+*.raw
+*.img
+*.iso
+*.hdd
+*.vdi
+*.vhd
+*.vhdx
+*.sparseimage
+*.dmg
+*.ova
+*.ovf
+images/
+qemu-*.log
+monitor.sock
+qemu.pid
+
+# --- QNX SDK / license material (never commit) ------------------------------
+*.lic
+*.licenses
+license*.key
+*.keyfile
+.com.qnx.license
+qnx-license*
+QNX-LICENSE*
+qnx800/
+qnx700/
+qnx710/
+qnxsdp/
+*.sdp
+
+# --- Secrets / local environment -------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+secrets/
+credentials.json
+
+# --- IDE / editor / OS caches ----------------------------------------------
+.vscode/
+.idea/
+*.iml
+.cproject
+.project
+.settings/
+.metadata/
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Tooling caches / logs --------------------------------------------------
+.cache/
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.log
+!.gitkeep
+tmp/
+.tmp/
+
+# Freebuff: platform-managed marker, never commit
+.freebuff/project-id
