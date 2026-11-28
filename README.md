@@ -126,7 +126,7 @@ Path B: QNX SDP 8.0 **for Windows** (`qnxsdp-env.bat`) plus Windows QEMU. The Li
 `scripts/*.sh` helpers stay as they are; the PowerShell equivalents live in `scripts\win\`.
 
 ```powershell
-# one command: env -> make -> image -> headless QEMU boot -> ssh smoke test
+# one command: env -> make -> image -> headless QEMU boot -> serial smoke test
 powershell -ExecutionPolicy Bypass -File .\scripts\win\smoke-test.ps1
 
 # import the SDK into the current shell and check every tool
@@ -144,7 +144,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win\smoke-test.ps1
 | `scripts\win\verify-env.ps1` | find `qnxsdp-env.bat` (`$env:QNX_SDP_ROOT`, `%USERPROFILE%\qnx800`, `C:\qnx800`, `D:\qnx800`), import `QNX_HOST`/`QNX_TARGET`, add `C:\Program Files\qemu` to `PATH`, check `qcc.exe -V`, `mkqnximage`, `make`, `qemu-system-x86_64.exe` |
 | `scripts\win\build-qnx-image.ps1` | `mkqnximage --type=qemu --arch=x86_64 --ssh-ident=... --build` -> `images\qnx800-x86_64.vmdk` (with the `sshd-auth` snippets) |
 | `scripts\win\run-qemu.ps1` | boot the image with user-mode networking (`ssh` on 2222, guest app on 8000), `-Headless` for a TCP serial console |
-| `scripts\win\smoke-test.ps1` | build + image + headless boot + serial sshd setup + `ssh` stdin transfer and run of `build\hello_qnx` |
+| `scripts\win\smoke-test.ps1` | build + `build\payload.tar` + image + headless boot with the tar on a second raw IDE drive; untars and runs `build\hello_qnx` from the serial console (no sshd) |
 
 The `Makefile` picks its recipes from the shell GNU make actually uses, not from the
 OS alone: on Windows make runs Git for Windows' `/usr/bin/sh` whenever `sh.exe` is in

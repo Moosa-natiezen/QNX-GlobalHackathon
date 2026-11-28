@@ -7,23 +7,25 @@
 # What it does, in order:
 #   1. source scripts/verify-env.sh when QNX_HOST/QNX_TARGET are not already set
 #   2. ./scripts/verify-env.sh --strict   (SDK, qcc, mkqnximage, qemu-system-x86_64)
-#   3. make -> build/hello_qnx, then print `file build/hello_qnx`
+#   3. make -> build/hello_qnx, print `file build/hello_qnx`, then package it as
+#      build/payload.tar (`tar -cf build/payload.tar -C build hello_qnx`)
 #   4. reuse images/qnx800-x86_64.vmdk, or build it with scripts/build-qnx-image.sh
 #   5. boot scripts/run-qemu.sh headless on a FIFO (/tmp/qnx-serial.in) with the
-#      serial console logged to /tmp/qnx-serial.log, wait for 'Startup complete'
-#      (a '#' on its own appears mid-boot, before the root shell is ready)
-#   6. in the guest: generate a writable Ed25519 host key in /data/home/root
-#      (/etc/ssh does not exist and /system/etc/ssh is read-only, so
-#      `ssh-keygen -A` cannot work), write a UsePAM no sshd_config whose HostKey
-#      points at that key, then start
-#      /system/bin/sshd -f /data/home/root/sshd_config and echo sshd_rc=$?
-#   7. pipe build/hello_qnx over ssh (no scp -O / sftp-server dependency), then
-#      chmod +x and run it, printing the guest's output
+#      serial console logged to /tmp/qnx-serial.log, and attach payload.tar as a
+#      second raw IDE drive (-drive file=build/payload.tar,format=raw,if=ide,index=1
+#      -> /dev/hd1), wait for 'Startup complete' (a '#' on its own appears
+#      mid-boot, before the root shell is ready)
+#   6. over the serial console: untar /dev/hd1 into /data/home/root, chmod +x and
+#      run hello_qnx, then wait for SMOKE_RC=<n>, print the guest's output and
+#      fail unless SMOKE_RC=0
+#
+# No sshd, ssh client or port forwarding is involved: the serial console that
+# already works is enough for local single-host development.
 #
 # Configuration:
 #   QNX_IMAGE_PATH    image to boot            [images/qnx800-x86_64.vmdk]
-#   QNX_SSH_PORT      forwarded ssh port      [2222]
 #   QNX_BOOT_TIMEOUT  seconds to wait for 'Startup complete' [180]
+#   QNX_RUN_TIMEOUT   seconds to wait for SMOKE_RC=            [90]
 #
 # Flags:
 #   --rebuild-image     rebuild the image first (build-qnx-image.sh --clean)
@@ -33,8 +35,9 @@
 #
 # Exit codes: 0 ok | 2 bad usage | 3 QNX env missing | 4 verify-env failed
 #             5 build produced no QNX binary | 6 image build failed
-#             7 no 'Startup complete' / QEMU died | 8 ssh unreachable or transfer failed
-#             9 guest program failed
+#             7 no 'Startup complete' / QEMU died
+#             8 payload tar could not be packaged
+#             9 guest program failed (SMOKE_RC non-zero or no reply)
 #
 # A trap on EXIT/INT/TERM always terminates the QEMU child and removes
 # /tmp/qnx-serial.* and /tmp/qnx.pid, so a failed run never leaves a VM behind.
@@ -48,8 +51,8 @@ SERIAL_IN="/tmp/qnx-serial.in"
 SERIAL_LOG="/tmp/qnx-serial.log"
 PID_FILE="/tmp/qnx.pid"
 
-QNX_SSH_PORT="${QNX_SSH_PORT:-2222}"
 TIMEOUT="${QNX_BOOT_TIMEOUT:-180}"
+RUN_TIMEOUT="${QNX_RUN_TIMEOUT:-90}"
 REBUILD=0
 DRY_RUN=0
 QEMU_PID=""
@@ -74,8 +77,8 @@ usage: ./scripts/smoke-test.sh [--rebuild-image] [--timeout SECONDS] [--dry-run]
 
 environment:
   QNX_IMAGE_PATH      image to boot            [images/qnx800-x86_64.vmdk]
-  QNX_SSH_PORT        forwarded ssh port       [2222]
   QNX_BOOT_TIMEOUT    seconds to wait for 'Startup complete'  [180]
+  QNX_RUN_TIMEOUT     seconds to wait for the guest's SMOKE_RC=  [90]
 
 Requires the QNX SDP 8.0 (QNX_HOST/QNX_TARGET, qcc, mkqnximage) and
 qemu-system-x86_64 on this machine. Serial log: /tmp/qnx-serial.log
@@ -121,6 +124,14 @@ case "$TIMEOUT" in
     ''|*[!0-9]*) die 2 "--timeout must be a whole number of seconds (got '$TIMEOUT')" ;;
 esac
 [ "$TIMEOUT" -gt 0 ] || die 2 "--timeout must be greater than zero"
+case "$RUN_TIMEOUT" in
+    ''|*[!0-9]*) die 2 "QNX_RUN_TIMEOUT must be a whole number of seconds (got '$RUN_TIMEOUT')" ;;
+esac
+[ "$RUN_TIMEOUT" -gt 0 ] || die 2 "QNX_RUN_TIMEOUT must be greater than zero"
+
+# The payload rides into the guest as a second raw IDE disk: index=1 -> /dev/hd1.
+PAYLOAD="build/payload.tar"
+PAYLOAD_DRIVE="file=$PAYLOAD,format=raw,if=ide,index=1"
 
 printf '== QNX 8.0 end-to-end smoke test ==\n'
 info "repo:   $REPO_ROOT"
@@ -171,6 +182,19 @@ else
         || die 5 "build/hello_qnx is not a QNX binary (see 'file' above) — it must be built with qcc, not host gcc"
 fi
 
+# --- 3b. payload tar -------------------------------------------------------
+# hello_qnx is packaged on its own so the guest can untar the raw drive at
+# /data/home/root without any network service running in the VM.
+if [ "$DRY_RUN" -eq 1 ]; then
+    dry "tar -cf $PAYLOAD -C build hello_qnx"
+else
+    command -v tar >/dev/null 2>&1 || die 8 "tar not found in PATH — it is needed to build $PAYLOAD"
+    info "packaging: tar -cf $PAYLOAD -C build hello_qnx"
+    tar -cf "$PAYLOAD" -C build hello_qnx || die 8 "tar failed — could not create $PAYLOAD"
+    [ -f "$PAYLOAD" ] || die 8 "tar finished but $PAYLOAD is missing"
+    info "payload: $PAYLOAD ($(wc -c < "$PAYLOAD" | tr -d ' ') bytes)"
+fi
+
 # --- 4. target image -------------------------------------------------------
 step "QEMU target image"
 IMAGE="${QNX_IMAGE_PATH:-$REPO_ROOT/images/qnx800-x86_64.vmdk}"
@@ -199,17 +223,19 @@ export QNX_IMAGE_PATH="$IMAGE"
 
 # --- 5. boot ---------------------------------------------------------------
 step "boot QEMU headless (serial console -> $SERIAL_LOG)"
-_qemu_args=(--ssh-port "$QNX_SSH_PORT")
+# run-qemu.sh appends QNX_EXTRA_ARGS to the qemu command line verbatim, which is
+# how the payload drive gets attached without changing run-qemu.sh itself.
+PAYLOAD_EXTRA_ARGS="-drive $PAYLOAD_DRIVE"
 if [ "$DRY_RUN" -eq 1 ]; then
     dry "rm -f $SERIAL_IN $SERIAL_LOG && mkfifo $SERIAL_IN"
-    dry "./scripts/run-qemu.sh ${_qemu_args[*]} < $SERIAL_IN > $SERIAL_LOG 2>&1 &   # pid -> $PID_FILE"
+    dry "QNX_EXTRA_ARGS=\"$PAYLOAD_EXTRA_ARGS\" ./scripts/run-qemu.sh < $SERIAL_IN > $SERIAL_LOG 2>&1 &   # pid -> $PID_FILE"
     dry "exec 3<>$SERIAL_IN   # read-write open: never blocks, never sends EOF"
     dry "wait up to ${TIMEOUT}s for 'Startup complete' in $SERIAL_LOG"
     dry "send newline and wait 1000 ms for the root shell prompt"
 else
     rm -f "$SERIAL_IN" "$SERIAL_LOG"
     mkfifo "$SERIAL_IN" || die 7 "could not create the serial FIFO $SERIAL_IN"
-    ./scripts/run-qemu.sh "${_qemu_args[@]}" < "$SERIAL_IN" > "$SERIAL_LOG" 2>&1 &
+    QNX_EXTRA_ARGS="$PAYLOAD_EXTRA_ARGS" ./scripts/run-qemu.sh < "$SERIAL_IN" > "$SERIAL_LOG" 2>&1 &
     QEMU_PID=$!
     printf '%s\n' "$QEMU_PID" > "$PID_FILE"
     info "QEMU pid $QEMU_PID"
@@ -250,79 +276,65 @@ else
     info "root shell prompt ready"
 fi
 
-# --- 6. sshd in the guest --------------------------------------------------
-step "start sshd in the guest without PAM"
-# /etc/ssh does not exist on the QNX 8.0 target and /system/etc/ssh is
-# read-only, so `ssh-keygen -A` fails with "Could not save your private key in
-# /etc/ssh/...: No such file or directory". Generate the host key in the
-# writable /data/home/root instead and point sshd at it explicitly — otherwise
-# it falls back to the read-only /system/etc/ssh paths and dies with
-# "Memory fault (core dumped)".
-_guest_cmds=(
-    '[ -f /data/home/root/ssh_host_ed25519_key ] || ssh-keygen -t ed25519 -N "" -f /data/home/root/ssh_host_ed25519_key'
-    "grep -v -i -E '^[[:space:]]*(UsePAM|HostKey|PubkeyAuthentication|StrictModes)[[:space:]]' /system/etc/ssh/sshd_config > /data/home/root/sshd_config"
-    "printf 'UsePAM no\nHostKey /data/home/root/ssh_host_ed25519_key\nPubkeyAuthentication yes\nStrictModes no\n' >> /data/home/root/sshd_config"
-    '/system/bin/sshd -f /data/home/root/sshd_config; echo "sshd_rc=$?"'
-)
-if [ "$DRY_RUN" -eq 1 ]; then
-    for _c in "${_guest_cmds[@]}"; do
-        dry "guest> $_c"
-        case "$_c" in
-            *ssh-keygen*) dry "pause ~1500 ms for host key generation" ;;
-        esac
-    done
-else
-    for _c in "${_guest_cmds[@]}"; do
-        info "guest> $_c"
-        printf '%s\n' "$_c" >&3
-        case "$_c" in
-            # ssh-keygen is slow under TCG; sshd must not start before the host
-            # key exists or it exits and port 22 never opens.
-            *ssh-keygen*) sleep 1.5 ;;
-            *) sleep 0.3 ;;
-        esac
-    done
-fi
+# --- 6. deploy and run over the serial console -----------------------------
+step "untar the payload drive in the guest and run hello_qnx"
+# payload.tar sits on the second IDE disk (/dev/hd1): no sshd, no credentials
+# and no port forwarding — the root shell on the serial console is enough.
+DEPLOY_CMD='mkdir -p /data/home/root && tar -xf /dev/hd1 -C /data/home/root && chmod +x /data/home/root/hello_qnx && /data/home/root/hello_qnx; echo "SMOKE_RC=$?"'
 
-# --- 7. ssh reachability ---------------------------------------------------
-step "wait for ssh on port $QNX_SSH_PORT"
-SSH_OPTS=(-p "$QNX_SSH_PORT"
-          -o StrictHostKeyChecking=no
-          -o UserKnownHostsFile=/dev/null
-          -o BatchMode=yes
-          -o ConnectTimeout=3
-          -o LogLevel=ERROR)
-if [ "$DRY_RUN" -eq 1 ]; then
-    dry "ssh ${SSH_OPTS[*]} root@localhost true   # retried for ~30s"
-else
-    _ssh_ok=0
-    for _try in $(seq 1 15); do
-        if ssh "${SSH_OPTS[@]}" root@localhost true </dev/null 2>/dev/null; then
-            _ssh_ok=1
-            break
-        fi
-        sleep 2
+# The emulated 16550 UART has a small receive FIFO, so a long line written in
+# one go can reach the guest's shell corrupted. Trickle it in small chunks and
+# then terminate the line.
+send_serial_line() {
+    local text="$1" i=0 take
+    while [ "$i" -lt "${#text}" ]; do
+        take="${text:$i:48}"
+        printf '%s' "$take" >&3
+        i=$((i + ${#take}))
+        [ "$i" -lt "${#text}" ] && sleep 0.02
     done
-    [ "$_ssh_ok" -eq 1 ] || die 8 "ssh never answered on port $QNX_SSH_PORT — is sshd running in the guest? (serial log: $SERIAL_LOG)"
-    info "ssh is up"
-fi
+    printf '\n' >&3
+}
 
-# --- 8. transfer and run ---------------------------------------------------
-step "transfer build/hello_qnx into the guest and run it"
-REMOTE_BIN="/data/home/root/hello_qnx"
 if [ "$DRY_RUN" -eq 1 ]; then
-    dry "cat build/hello_qnx | ssh ${SSH_OPTS[*]} root@localhost 'cat > $REMOTE_BIN && chmod +x $REMOTE_BIN'"
-    dry "ssh ${SSH_OPTS[*]} root@localhost '$REMOTE_BIN'"
+    dry "guest> $DEPLOY_CMD"
+    dry "read $SERIAL_LOG until SMOKE_RC=<n> appears (timeout ${RUN_TIMEOUT}s)"
+    dry "fail unless SMOKE_RC=0, and print the captured hello_qnx output"
     step "done (dry run: nothing was executed)"
 else
-    cat build/hello_qnx | ssh "${SSH_OPTS[@]}" root@localhost \
-        "cat > $REMOTE_BIN && chmod +x $REMOTE_BIN" \
-        || die 8 "transfer of build/hello_qnx failed"
-    info "running $REMOTE_BIN inside the QNX 8.0 guest:"
+    info "guest> $DEPLOY_CMD"
+    send_serial_line "$DEPLOY_CMD"
+
+    _deadline=$((SECONDS + RUN_TIMEOUT))
+    _smoke=""
+    while [ "$SECONDS" -lt "$_deadline" ]; do
+        _smoke="$(grep -o 'SMOKE_RC=[0-9][0-9]*' "$SERIAL_LOG" 2>/dev/null | tail -1)"
+        [ -n "$_smoke" ] && break
+        if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+            tail -30 "$SERIAL_LOG" >&2 2>/dev/null
+            die 7 "QEMU exited before the guest reported SMOKE_RC= (see $SERIAL_LOG)"
+        fi
+        sleep 1
+    done
+    if [ -z "$_smoke" ]; then
+        tail -30 "$SERIAL_LOG" >&2 2>/dev/null
+        die 9 "no SMOKE_RC= after ${RUN_TIMEOUT}s — does the guest ship tar, and did the payload drive attach as /dev/hd1? (serial log: $SERIAL_LOG)"
+    fi
+    _guest_rc="${_smoke#SMOKE_RC=}"
+
+    # Everything between the echoed command and the SMOKE_RC line is the
+    # program's own output; what comes before is boot chatter and the prompt.
+    info "hello_qnx output from the QNX 8.0 guest:"
     printf '   ---- guest output ----\n'
-    ssh "${SSH_OPTS[@]}" root@localhost "$REMOTE_BIN"
-    _guest_rc=$?
+    awk -v marker='hello_qnx; echo' '
+        !seen && index($0, marker) { seen = 1; next }
+        /SMOKE_RC=/ { exit }
+        seen { print }
+    ' "$SERIAL_LOG" \
+        | tr -d '\r' \
+        | sed -e '/^[[:space:]]*$/d' -e '/^[[:space:]]*#[[:space:]]*$/d' -e 's/^/   | /'
     printf '   ----------------------\n'
-    [ "$_guest_rc" -eq 0 ] || die 9 "$REMOTE_BIN exited $_guest_rc inside the guest"
+
+    [ "$_guest_rc" -eq 0 ] || die 9 "hello_qnx exited $_guest_rc inside the guest (SMOKE_RC=$_guest_rc)"
     step "PASS — hello_qnx built for QNX 8.0, booted under QEMU, and ran in the guest"
 fi

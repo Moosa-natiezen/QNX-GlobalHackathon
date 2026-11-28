@@ -8,18 +8,20 @@
 
       1. import scripts\win\verify-env.ps1 when QNX_HOST/QNX_TARGET are unset
       2. run scripts\win\verify-env.ps1 -Strict (SDK, qcc, mkqnximage, make, QEMU)
-      3. make -> build\hello_qnx
+      3. make -> build\hello_qnx, then package it into build\payload.tar with
+         tar.exe (System32\tar.exe ships with Windows 10/11)
       4. reuse images\qnx800-x86_64.vmdk, or build it with build-qnx-image.ps1
-      5. boot QEMU headless with the serial console on tcp:127.0.0.1:<SerialPort>
-         and wait for the guest to print 'Startup complete' (a '#' on its own can
-         appear mid-boot, long before the root shell is listening on serial)
-      6. in the guest: generate a writable Ed25519 host key in /data/home/root
-         (/etc/ssh does not exist and /system/etc/ssh is read-only, so
-         `ssh-keygen -A` cannot work), write a UsePAM no sshd_config whose
-         HostKey points at that key, then start
-         /system/bin/sshd -f /data/home/root/sshd_config and echo sshd_rc=$?
-      7. pipe build\hello_qnx over ssh (no scp/sftp-server dependency), chmod +x
-         and run it, printing the guest's output
+      5. boot QEMU headless with build\payload.tar as a second raw IDE drive
+         (-drive file=build/payload.tar,format=raw,if=ide,index=1 -> /dev/hd1)
+         and the serial console on tcp:127.0.0.1:<SerialPort>; wait for the guest
+         to print 'Startup complete' (a '#' on its own can appear mid-boot, long
+         before the root shell is listening on serial)
+      6. over the serial console: untar /dev/hd1 into /data/home/root, chmod +x
+         and run hello_qnx, then wait for SMOKE_RC=<n>, print the guest's own
+         output, and fail unless SMOKE_RC=0
+
+    No sshd, SSH client or port forwarding is involved: the serial console that
+    already works is enough for local single-host development.
 
     A try/finally block always terminates the QEMU process it started.
 
@@ -29,8 +31,9 @@
 .PARAMETER TimeoutSec
     Seconds to wait for 'Startup complete' in the serial console. Default 180.
 
-.PARAMETER SshPort
-    Host port forwarded to guest :22. Default 2222.
+.PARAMETER RunTimeoutSec
+    Seconds to wait for the guest's SMOKE_RC= line after the payload command is
+    sent. Default 90.
 
 .PARAMETER SerialPort
     Host TCP port carrying the headless serial console. Default 4444.
@@ -47,14 +50,15 @@
 .NOTES
     Exit codes: 0 ok | 2 bad usage | 3 QNX env missing | 4 verify-env failed
                 5 build produced no QNX binary | 6 image build failed
-                7 no 'Startup complete' / QEMU died | 8 ssh unreachable or transfer failed
-                9 guest program failed
+                7 no 'Startup complete' / QEMU died
+                8 payload tar could not be packaged or attached
+                9 guest program failed (SMOKE_RC non-zero or no reply)
 #>
 [CmdletBinding()]
 param(
     [switch]$RebuildImage,
     [int]$TimeoutSec = 180,
-    [int]$SshPort = 2222,
+    [int]$RunTimeoutSec = 90,
     [int]$SerialPort = 4444,
     [switch]$DryRun
 )
@@ -65,7 +69,9 @@ $RepoRoot   = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $BinName    = 'build\hello_qnx'
 $Target     = Join-Path $RepoRoot $BinName
 $ImagePath  = if ($env:QNX_IMAGE_PATH) { $env:QNX_IMAGE_PATH } else { Join-Path $RepoRoot 'images\qnx800-x86_64.vmdk' }
-$RemoteBin  = '/data/home/root/hello_qnx'
+# Forward slashes: this string is handed to QEMU verbatim.
+$PayloadName = 'build/payload.tar'
+$Payload     = Join-Path $RepoRoot 'build\payload.tar'
 
 $TempDir    = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
 $SerialLog  = Join-Path $TempDir 'qnx-serial.log'
@@ -145,7 +151,7 @@ function Get-DriveFormat {
 }
 
 function New-QemuArguments {
-    param([string]$Path, [int]$Ssh, [int]$Serial, [string]$Format)
+    param([string]$Path, [string]$Payload, [int]$Serial, [string]$Format)
 
     $arguments = New-Object System.Collections.Generic.List[string]
     $arguments.Add('-name');    $arguments.Add('qnx800')
@@ -154,59 +160,45 @@ function New-QemuArguments {
     # QNX 8.0 x86_64 stalls on QEMU's legacy qemu64 default before the serial
     # console comes up, so ask for the widest CPU model available.
     $arguments.Add('-cpu');     $arguments.Add($(if ($env:QNX_QEMU_CPU) { $env:QNX_QEMU_CPU } else { 'max' }))
-    $arguments.Add('-netdev');  $arguments.Add("user,id=net0,hostfwd=tcp::$Ssh-:22,hostfwd=tcp::8000-:8000")
+    # Only the guest app port is forwarded now - nothing in the guest listens on :22.
+    $arguments.Add('-netdev');  $arguments.Add('user,id=net0,hostfwd=tcp::8000-:8000')
     $arguments.Add('-device');  $arguments.Add('virtio-net-pci,netdev=net0')
     if ($Format -eq 'kernel') {
         $arguments.Add('-kernel'); $arguments.Add($Path)
     } else {
         $arguments.Add('-drive');  $arguments.Add("file=$Path,format=$Format,if=ide,index=0")
     }
+    # Second raw IDE disk (index=1 -> /dev/hd1 in the guest) carrying payload.tar.
+    if ($Payload) {
+        $arguments.Add('-drive');  $arguments.Add("file=$Payload,format=raw,if=ide,index=1")
+    }
     $arguments.Add('-display'); $arguments.Add('none')
     $arguments.Add('-serial');  $arguments.Add("tcp:127.0.0.1:$Serial,server,nowait")
     return $arguments.ToArray()
 }
 
-# Uploads a file over ssh's stdin; the remote command receives the bytes.
-# ssh's stdin is bound to a FileStream rather than a PowerShell pipeline so the
-# payload stays byte-identical (no string encoding on the way through).
-function Invoke-SshUpload {
-    param(
-        [Parameter(Mandatory = $true)][string]$SshExe,
-        [Parameter(Mandatory = $true)][string[]]$SshArgs,
-        [Parameter(Mandatory = $true)][string]$SourcePath,
-        [Parameter(Mandatory = $true)][string]$RemoteCommand
-    )
-
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName               = $SshExe
-    $psi.Arguments              = (@($SshArgs) + @($RemoteCommand) | ForEach-Object { ConvertTo-QuotedArgument $_ }) -join ' '
-    $psi.UseShellExecute        = $false
-    $psi.RedirectStandardInput  = $true
-    $psi.CreateNoWindow         = $true
-
-    $process = [System.Diagnostics.Process]::Start($psi)
-    try {
-        $bytes = [System.IO.File]::ReadAllBytes($SourcePath)
-        $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-        $process.StandardInput.BaseStream.Flush()
-        $process.StandardInput.Close()
-        $process.WaitForExit()
-        return $process.ExitCode
-    } finally {
-        $process.Dispose()
-    }
-}
-
 function Send-SerialLine {
     param([System.Net.Sockets.NetworkStream]$Stream, [string]$Text)
-    $bytes = [System.Text.Encoding]::ASCII.GetBytes($Text + "`n")
-    $Stream.Write($bytes, 0, $bytes.Length)
+    # The emulated 16550 has a small receive FIFO, so a long line written in one
+    # go can overrun it and reach the guest's shell corrupted. Trickle it in
+    # small chunks, then terminate the line.
+    $index = 0
+    while ($index -lt $Text.Length) {
+        $take  = [Math]::Min(48, $Text.Length - $index)
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($Text.Substring($index, $take))
+        $Stream.Write($bytes, 0, $bytes.Length)
+        $Stream.Flush()
+        $index += $take
+        if ($index -lt $Text.Length) { Start-Sleep -Milliseconds 20 }
+    }
+    $newline = [System.Text.Encoding]::ASCII.GetBytes("`n")
+    $Stream.Write($newline, 0, $newline.Length)
     $Stream.Flush()
 }
 
 # Copies whatever the guest has already written to the serial console into the
 # in-memory log and qnx-serial.log. Short ReadTimeout so a quiet console returns
-# immediately instead of stalling the step that is waiting on ssh.
+# immediately instead of stalling the step that is waiting on it.
 function Read-SerialPending {
     param(
         [System.Net.Sockets.NetworkStream]$Stream,
@@ -237,7 +229,7 @@ function Read-SerialPending {
 }
 
 # Waits the given time while keeping the serial log fed, so guest output and
-# sshd errors land in qnx-serial.log instead of sitting unread on the socket.
+# errors land in qnx-serial.log instead of sitting unread on the socket.
 function Wait-SerialQuiet {
     param(
         [System.Net.Sockets.NetworkStream]$Stream,
@@ -252,14 +244,25 @@ function Wait-SerialQuiet {
     } while ((Get-Date) -lt $deadline)
 }
 
-# Reads the serial console until the guest reports 'Startup complete'.
-#
-# A '#' alone is NOT readiness: QNX 8.0 prints "# ---> Starting devb" while it
-# is still booting, before /system, /data, networking or the root shell exist,
-# so matching '#' sends the sshd commands to a console with no shell behind it.
+# Reads the serial console until the guest output matches $Pattern (regex).
+# Used twice: '#' is NOT readiness (QNX 8.0 prints "# ---> Starting devb" while
+# it is still booting, before /system, /data, networking or the root shell
+# exist), so boot waits for 'Startup complete', and the payload step waits for
+# the guest's SMOKE_RC=<n> line.
 function Wait-SerialStartup {
     param(
         [Parameter(Mandatory = $true)][System.Net.Sockets.NetworkStream]$Stream,
+        [Parameter(Mandatory = $true)][int]$TimeoutSec,
+        [Parameter(Mandatory = $true)][System.Text.StringBuilder]$Log
+    )
+
+    return (Wait-SerialMatch -Stream $Stream -Pattern 'Startup complete' -TimeoutSec $TimeoutSec -Log $Log)
+}
+
+function Wait-SerialMatch {
+    param(
+        [Parameter(Mandatory = $true)][System.Net.Sockets.NetworkStream]$Stream,
+        [Parameter(Mandatory = $true)][string]$Pattern,
         [Parameter(Mandatory = $true)][int]$TimeoutSec,
         [Parameter(Mandatory = $true)][System.Text.StringBuilder]$Log
     )
@@ -268,6 +271,7 @@ function Wait-SerialStartup {
     $buffer   = New-Object byte[] 8192
 
     while ((Get-Date) -lt $deadline) {
+        if ([regex]::IsMatch($Log.ToString(), $Pattern)) { return $true }
         if ($script:QemuProcess -and $script:QemuProcess.HasExited) { return $false }
         $read = 0
         try {
@@ -279,17 +283,17 @@ function Wait-SerialStartup {
             $chunk = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
             [void]$Log.Append($chunk)
             [System.IO.File]::AppendAllText($SerialLog, $chunk)
-            if ($Log.ToString() -match 'Startup complete') { return $true }
         } else {
             Start-Sleep -Milliseconds 250
         }
     }
-    return $false
+    return ([regex]::IsMatch($Log.ToString(), $Pattern))
 }
 
 Set-Location -LiteralPath $RepoRoot
 
 if ($TimeoutSec -le 0) { Write-Host 'error: -TimeoutSec must be greater than zero' -ForegroundColor Red; exit 2 }
+if ($RunTimeoutSec -le 0) { Write-Host 'error: -RunTimeoutSec must be greater than zero' -ForegroundColor Red; exit 2 }
 
 Write-Host '== QNX 8.0 end-to-end smoke test (Windows) =='
 Write-Info "repo:   $RepoRoot"
@@ -330,7 +334,7 @@ try {
     }
 
     # --- 3. cross-compile --------------------------------------------------
-    Write-Step 'cross-compile the smoke test (make)'
+    Write-Step 'cross-compile and package the smoke test (make + tar)'
     $makeExe = Get-Command 'make.exe' -ErrorAction SilentlyContinue
     if (-not $makeExe) { $makeExe = Get-Command 'make' -ErrorAction SilentlyContinue }
     if (-not $makeExe) { Stop-WithError 5 'make.exe not found in PATH - install GNU Make for Windows' }
@@ -354,6 +358,23 @@ try {
         } else {
             Write-Info "file.exe is not in PATH - verify the ELF header with: ntox86_64-objdump -p $BinName"
         }
+    }
+
+    # Package the binary as a tar file so it can ride into the guest as a raw
+    # disk. tar.exe is part of Windows 10/11 (C:\Windows\System32\tar.exe).
+    $tarExe = Get-Command 'tar.exe' -ErrorAction SilentlyContinue
+    if (-not $tarExe) { $tarExe = Get-Command 'tar' -ErrorAction SilentlyContinue }
+    if (-not $tarExe -and -not $DryRun) {
+        Stop-WithError 8 'tar.exe not found in PATH - Windows 10/11 ship it as C:\Windows\System32\tar.exe'
+    }
+    if ($DryRun) {
+        Write-Dry "tar -cf $PayloadName -C build hello_qnx"
+    } else {
+        Write-Info "packaging: tar -cf $PayloadName -C build hello_qnx"
+        & $tarExe.Source -cf $PayloadName -C build hello_qnx
+        if ($LASTEXITCODE -ne 0) { Stop-WithError 8 "tar exited $LASTEXITCODE - could not create $PayloadName" }
+        if (-not (Test-Path -LiteralPath $Payload -PathType Leaf)) { Stop-WithError 8 "tar finished but $PayloadName is missing" }
+        Write-Info ("payload: {0} ({1:N0} bytes)" -f $PayloadName, (Get-Item -LiteralPath $Payload).Length)
     }
 
     # --- 4. target image ---------------------------------------------------
@@ -387,7 +408,7 @@ try {
     # --- 5. boot -----------------------------------------------------------
     Write-Step "boot QEMU headless (serial console -> tcp:127.0.0.1:$SerialPort)"
     $format    = Get-DriveFormat -Path $ImagePath
-    $qemuArgs  = New-QemuArguments -Path $ImagePath -Ssh $SshPort -Serial $SerialPort -Format $format
+    $qemuArgs  = New-QemuArguments -Path $ImagePath -Payload $PayloadName -Serial $SerialPort -Format $format
     $qemuExe   = Resolve-Qemu
 
     if ($DryRun) {
@@ -397,6 +418,7 @@ try {
         Write-Dry ("connect System.Net.Sockets.TcpClient to 127.0.0.1:{0}" -f $SerialPort)
         Write-Dry ("wait up to {0}s for 'Startup complete' in the serial console" -f $TimeoutSec)
         Write-Dry 'send newline and wait 1000 ms for the root shell prompt'
+        Write-Dry ("send the payload command over the serial console (timeout {0}s for SMOKE_RC=)" -f $RunTimeoutSec)
     } else {
         if (-not $qemuExe) { Stop-WithError 4 'qemu-system-x86_64.exe not found in PATH' }
 
@@ -442,91 +464,55 @@ try {
         Write-Info 'root shell prompt ready'
     }
 
-    # --- 6. sshd in the guest ---------------------------------------------
-    Write-Step 'start sshd in the guest without PAM'
-    # /etc/ssh does not exist on the QNX 8.0 target and /system/etc/ssh is
-    # read-only, so `ssh-keygen -A` fails with "Could not save your private key
-    # in /etc/ssh/...: No such file or directory". Generate the host key in the
-    # writable /data/home/root instead and point sshd at it explicitly -
-    # otherwise it falls back to the read-only /system/etc/ssh paths and dies
-    # with "Memory fault (core dumped)".
-    $guestCommands = @(
-        '[ -f /data/home/root/ssh_host_ed25519_key ] || ssh-keygen -t ed25519 -N "" -f /data/home/root/ssh_host_ed25519_key',
-        "grep -v -i -E '^[[:space:]]*(UsePAM|HostKey|PubkeyAuthentication|StrictModes)[[:space:]]' /system/etc/ssh/sshd_config > /data/home/root/sshd_config",
-        "printf 'UsePAM no\nHostKey /data/home/root/ssh_host_ed25519_key\nPubkeyAuthentication yes\nStrictModes no\n' >> /data/home/root/sshd_config",
-        '/system/bin/sshd -f /data/home/root/sshd_config; echo "sshd_rc=$?"'
-    )
-    if ($DryRun) {
-        foreach ($command in $guestCommands) {
-            Write-Dry "guest> $command"
-            if ($command -like '*ssh-keygen*') {
-                Write-Dry 'pause ~1500 ms for host key generation (draining the serial log)'
-            }
-        }
-    } else {
-        foreach ($command in $guestCommands) {
-            Write-Info "guest> $command"
-            Send-SerialLine -Stream $stream -Text $command
-            if ($command -like '*ssh-keygen*') {
-                # ssh-keygen is slow under TCG; sshd must not start before the
-                # host key exists or it exits and port 22 never opens.
-                Wait-SerialQuiet -Stream $stream -Log $serialText -Milliseconds 1500
-            } else {
-                Wait-SerialQuiet -Stream $stream -Log $serialText -Milliseconds 300
-            }
-        }
-    }
-
-    # --- 7. ssh reachability ----------------------------------------------
-    Write-Step "wait for ssh on port $SshPort"
-    $sshExe = Get-Command 'ssh.exe' -ErrorAction SilentlyContinue
-    if (-not $sshExe) { $sshExe = Get-Command 'ssh' -ErrorAction SilentlyContinue }
-    if (-not $sshExe) { Stop-WithError 8 'ssh.exe not found in PATH - install the OpenSSH Client optional feature' }
-
-    $sshArgs = @(
-        '-p', "$SshPort",
-        '-o', 'StrictHostKeyChecking=no',
-        '-o', 'UserKnownHostsFile=NUL',
-        '-o', 'BatchMode=yes',
-        '-o', 'ConnectTimeout=3',
-        '-o', 'LogLevel=ERROR'
-    )
+    # --- 6. deploy and run over the serial console -------------------------
+    Write-Step 'untar the payload drive in the guest and run hello_qnx'
+    # payload.tar sits on the second IDE disk (/dev/hd1); no sshd, no auth, no
+    # port forwarding - the QNX root shell on the serial console is enough.
+    $deployCommand = 'mkdir -p /data/home/root && tar -xf /dev/hd1 -C /data/home/root && chmod +x /data/home/root/hello_qnx && /data/home/root/hello_qnx; echo "SMOKE_RC=$?"'
 
     if ($DryRun) {
-        Write-Dry ("ssh {0} root@localhost true   # retried for ~30s" -f ($sshArgs -join ' '))
-    } else {
-        $sshUp = $false
-        for ($attempt = 0; $attempt -lt 15; $attempt++) {
-            & $sshExe.Source @sshArgs 'root@localhost' 'true' 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) { $sshUp = $true; break }
-            # Keep the console drained while sshd starts, so its errors are logged.
-            Wait-SerialQuiet -Stream $stream -Log $serialText -Milliseconds 2000
-        }
-        if (-not $sshUp) {
-            Show-Diagnostics
-            Stop-WithError 8 ("ssh never answered on port {0} - is sshd running in the guest? (serial log: {1})" -f $SshPort, $SerialLog)
-        }
-        Write-Info 'ssh is up'
-    }
-
-    # --- 8. transfer and run ----------------------------------------------
-    Write-Step "transfer $BinName into the guest and run it"
-    $uploadCommand = "cat > $RemoteBin && chmod +x $RemoteBin"
-
-    if ($DryRun) {
-        Write-Dry ("type {0} | ssh {1} root@localhost `"{2}`"" -f $BinName, ($sshArgs -join ' '), $uploadCommand)
-        Write-Dry ("ssh {0} root@localhost {1}" -f ($sshArgs -join ' '), $RemoteBin)
+        Write-Dry "guest> $deployCommand"
+        Write-Dry ("read the serial console until SMOKE_RC=<n> appears (timeout {0}s)" -f $RunTimeoutSec)
+        Write-Dry 'fail unless SMOKE_RC=0, and print the captured hello_qnx output'
         Write-Step 'done (dry run: nothing was executed)'
     } else {
-        $uploadExit = Invoke-SshUpload -SshExe $sshExe.Source -SshArgs $sshArgs -SourcePath $Target -RemoteCommand $uploadCommand
-        if ($uploadExit -ne 0) { Stop-WithError 8 "transfer of $BinName failed (ssh exited $uploadExit)" }
+        Write-Info "guest> $deployCommand"
+        Send-SerialLine -Stream $stream -Text $deployCommand
 
-        Write-Info "running $RemoteBin inside the QNX 8.0 guest:"
+        if (-not (Wait-SerialMatch -Stream $stream -Pattern 'SMOKE_RC=[0-9]+' -TimeoutSec $RunTimeoutSec -Log $serialText)) {
+            Show-Diagnostics
+            Stop-WithError 9 ("no SMOKE_RC= on the serial console after {0}s - does the guest ship tar, and did the payload drive attach as /dev/hd1? (serial log: {1})" -f $RunTimeoutSec, $SerialLog)
+        }
+
+        # Everything between the echoed command and the SMOKE_RC line is the
+        # program's own output; what comes before is boot chatter and prompt.
+        $guestLines = New-Object System.Collections.Generic.List[string]
+        $deployRc   = -1
+        $echoing    = $true
+        foreach ($line in ($serialText.ToString() -split "`r?`n")) {
+            # The echoed command line contains 'SMOKE_RC=$?', so it has to be
+            # consumed before the marker itself is looked for.
+            if ($echoing) {
+                if ($line.Contains('hello_qnx; echo')) { $echoing = $false }
+                continue
+            }
+            $marker = [regex]::Match($line, 'SMOKE_RC=([0-9]+)')
+            if ($marker.Success) { $deployRc = [int]$marker.Groups[1].Value; break }
+            $guestLines.Add($line)
+        }
+
+        Write-Info 'hello_qnx output from the QNX 8.0 guest:'
         Write-Host '   ---- guest output ----'
-        & $sshExe.Source @sshArgs 'root@localhost' $RemoteBin
-        $guestExit = $LASTEXITCODE
+        foreach ($line in $guestLines) {
+            if ($line -match '^\s*#?\s*$') { continue }
+            Write-Host ("   | {0}" -f $line.TrimEnd())
+        }
         Write-Host '   ----------------------'
-        if ($guestExit -ne 0) { Stop-WithError 9 "$RemoteBin exited $guestExit inside the guest" }
+
+        if ($deployRc -ne 0) {
+            Show-Diagnostics
+            Stop-WithError 9 ("hello_qnx exited {0} inside the guest (SMOKE_RC={0})" -f $deployRc)
+        }
 
         Write-Step 'PASS - hello_qnx built for QNX 8.0, booted under QEMU, and ran in the guest'
     }
