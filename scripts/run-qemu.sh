@@ -54,10 +54,13 @@ while [ $# -gt 0 ]; do
 done
 
 # --- locate the target image ----------------------------------------------
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)"
+
 find_image() {
     [ -n "$QNX_IMAGE_PATH" ] && [ -f "$QNX_IMAGE_PATH" ] && { printf '%s\n' "$QNX_IMAGE_PATH"; return 0; }
     local root pat f
-    for root in "${QNX_SDP_ROOT:-}" "$HOME/qnx800" /opt/qnx800 /usr/local/qnx800; do
+    # Repo-local images/ (written by scripts/build-qnx-image.sh) wins over an SDK copy.
+    for root in "$REPO_ROOT/images" "${QNX_SDP_ROOT:-}" "$HOME/qnx800" /opt/qnx800 /usr/local/qnx800; do
         [ -n "$root" ] && [ -d "$root" ] || continue
         for pat in "$root/images" "$root"; do
             [ -d "$pat" ] || continue

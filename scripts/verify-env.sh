@@ -80,6 +80,11 @@ _qe_find_sdk() {
     return 1
 }
 
+# Repository root, so images/ built by scripts/build-qnx-image.sh is found.
+_qe_repo_root() {
+    cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd
+}
+
 # Best-effort search for a bootable QNX 8.0 target image.
 _qe_find_image() {
     local pat f
@@ -88,6 +93,7 @@ _qe_find_image() {
         return 0
     fi
     for pat in \
+        "$(_qe_repo_root)/images" \
         "${QNX_SDP_ROOT:-}/images" "${1:-}/images" \
         "$HOME/qnx800/images" /opt/qnx800/images \
         "${1:-}" "$HOME/qnx800" /opt/qnx800

@@ -1,50 +1,79 @@
-# Workflow — QEMU boot, run, and evidence capture
+# Workflow — QEMU image build, boot, run, and evidence capture
 
 QNX 8.0 targets run under QEMU with a QNX-built boot image (`procnto-smp` + `startup-*` +
-`build/` image `.ifs`). The VM disk image itself is **never committed** (see `.gitignore`).
+an `.ifs` or a disk image). The VM disk image itself is **never committed** — `images/` is
+in `.gitignore`.
 
-## 1. Environment
-
-```bash
-source "${QNX_SDP_DIR:?}/qnxsdp-env.sh"
-export QNX_TARGET_IMAGE="${QNX_TARGET_IMAGE:?path to your local QNX 8.0 QEMU image (.img/.ifs)}"
-export QNX_QEMU="${QNX_QEMU:-qemu-system-x86_64}"
-```
-
-The QNX SDP ships QEMU launch helpers under the SDK (`$QNX_TARGET/../scripts/`, or the
-`qemu-*.sh` scripts next to the image). Prefer the SDK's own script, wrapped by
-`scripts/qemu-run.sh`, over a hand-rolled command line.
-
-## 2. Boot
+## 1. Build the QEMU target image
 
 ```bash
-# reference shape — adapt flags to the image you were given
-"$QNX_QEMU" -m 1024 -smp 2 \
-  -kernel "$QNX_TARGET_IMAGE" \
-  -append "if=ide" \
-  -serial mon:stdio -display none -no-reboot
+source scripts/verify-env.sh                 # QNX_HOST / QNX_TARGET / mkqnximage in PATH
+./scripts/build-qnx-image.sh                 # or: --clean / --vm-dir DIR / --ssh-ident KEY
 ```
 
-Connect over serial console. Wait for the shell prompt from `procnto-smp` before running
-anything; a boot log without a shell is not a run.
+`scripts/build-qnx-image.sh` runs `mkqnximage --type=qemu --arch=x86_64 --ssh-ident=…
+--build` (from the SDP host tools, no 20 GB desktop package needed) in
+`images/qnx800-vm/`, then publishes `output/disk-qemu.vmdk` to
+`images/qnx800-x86_64.vmdk`, which `scripts/run-qemu.sh` auto-detects.
 
-## 3. Deploy and run the payload
+- It refuses a non-empty build directory unless `--clean` is passed (`--clean` deletes the
+  guest's `/data`).
+- It injects `$HOME/.ssh/id_ed25519.pub` (falling back to `id_rsa.pub`, generating an
+  ed25519 key if neither exists), so root login from this host works without a password.
+- Override the key with `QNX_SSH_PUBKEY` / `--ssh-ident`, the build dir with `QNX_VM_DIR` /
+  `--vm-dir`, and the published path with `QNX_IMAGE_OUT`.
 
-Typical options, in order of preference:
+## 2. Environment
 
-1. **QEMU shared folder / 9p or an attached FAT/EXT image** mounted at `/mnt` in the guest.
-2. **Embed** the binary in the `.ifs` image via the QNX build file (`[+script]`, `[type=a]`).
-3. **Network transfer** (`scp`/`ftp` if the image has `qconn`/`inetd`).
+```bash
+export QNX_IMAGE_PATH="$PWD/images/qnx800-x86_64.vmdk"   # optional, auto-detected
+```
+
+Do not hand-roll a QEMU command line: `scripts/run-qemu.sh` already configures user-mode
+networking (SSH on `2222`, app port `8000`) and handles `.vmdk`/`.img`/`.qcow2`/`.ifs`.
+Use its `--dry-run` to see the exact command being run.
+
+## 3. Boot
+
+```bash
+./scripts/run-qemu.sh                 # headless, serial console in this terminal
+./scripts/run-qemu.sh --gui           # graphical QNX window instead
+```
+
+Wait for the `procnto-smp` shell prompt before running anything; a boot log without a
+shell is not a run.
+
+Then start SSH **without PAM** — the stock QNX 8.0 `sshd` aborts at startup when PAM is
+enabled:
 
 ```bash
 # inside the QNX guest
-ls -l /mnt/<target> && chmod +x /mnt/<target>
-/mnt/<target>
+/usr/sbin/sshd -o UsePAM=no
+ssh-keygen -A        # only if sshd reports missing host keys
+```
+
+```bash
+# from the host
+ssh -p 2222 root@localhost
+```
+
+## 4. Deploy and run the payload
+
+Typical options, in order of preference:
+
+1. **Network transfer** (now that `sshd` runs): `scp -P 2222 build/<target> root@localhost:/tmp/`.
+2. **QEMU shared folder / 9p or an attached FAT/EXT image** mounted at `/mnt` in the guest.
+3. **Embed** the binary in the `.ifs` image via the QNX build file (`[+script]`, `[type=a]`).
+
+```bash
+# inside the QNX guest
+ls -l /tmp/<target> && chmod +x /tmp/<target>
+/tmp/<target>
 pidin | head -20      # process proof: procnto-smp running, payload listed
 sin                   # namespace proof: resource-manager paths registered
 ```
 
-## 4. Evidence to commit (`docs/evidence/`)
+## 5. Evidence to commit (`docs/evidence/`)
 
 | File | Content |
 | --- | --- |
