@@ -1,0 +1,225 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Boot the QNX Neutrino 8.0 target image under QEMU on Windows.
+
+.DESCRIPTION
+    Windows counterpart of scripts/run-qemu.sh. User-mode networking is
+    pre-configured so the guest is reachable without any host network setup:
+
+        ssh  -p 2222 root@localhost
+        type build\hello_qnx | ssh -p 2222 root@localhost "cat > /tmp/hello_qnx"
+        http://localhost:8000/                  (guest app port)
+
+    With -Headless the VM runs without a window and the QNX serial console is
+    exposed on tcp:127.0.0.1:<SerialPort>, e.g.:
+
+        .\scripts\win\run-qemu.ps1 -Headless
+        # in another shell
+        $c = New-Object System.Net.Sockets.TcpClient('127.0.0.1', 4444)
+
+.PARAMETER Image
+    QNX 8.0 target image. Default: $env:QNX_IMAGE_PATH, else
+    <repo>\images\qnx800-x86_64.vmdk, else the first .vmdk/.img/.qcow2/.ifs
+    found in <repo>\images.
+
+.PARAMETER Ram
+    Guest memory for -m. Default 2048M.
+
+.PARAMETER Cpus
+    vCPU count for -smp. Default 2.
+
+.PARAMETER Headless
+    Pass -display none and -serial tcp:127.0.0.1:<SerialPort>,server,nowait.
+
+.PARAMETER SerialPort
+    TCP port for the serial console in headless mode. Default 4444.
+
+.PARAMETER SshPort
+    Host port forwarded to guest :22. Default 2222.
+
+.PARAMETER AppPort
+    Host port forwarded to guest :8000. Default 8000.
+
+.PARAMETER ExtraArgs
+    Extra arguments appended verbatim to the QEMU command line.
+
+.PARAMETER DryRun
+    Print the QEMU command line and exit without booting.
+
+.EXAMPLE
+    .\scripts\win\run-qemu.ps1
+
+.EXAMPLE
+    .\scripts\win\run-qemu.ps1 -Headless -SerialPort 4444 -SshPort 2222
+
+.NOTES
+    Exit codes: 0 ok | 2 bad usage | 3 target image missing | 4 QEMU missing
+                5 unsupported image format
+#>
+[CmdletBinding()]
+param(
+    [string]$Image,
+    [string]$Ram = '2048M',
+    [int]$Cpus = 2,
+    [switch]$Headless,
+    [int]$SerialPort = 4444,
+    [int]$SshPort = 2222,
+    [int]$AppPort = 8000,
+    [string]$ExtraArgs,
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = 'Continue'
+
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+
+function Stop-WithError {
+    param([int]$Code, [string]$Message)
+    Write-Host ("error: {0}" -f $Message) -ForegroundColor Red
+    exit $Code
+}
+
+function ConvertTo-QuotedArgument {
+    param([string]$Value)
+    if ($Value -match '[\s"]') { return '"' + ($Value -replace '"', '\"') + '"' }
+    return $Value
+}
+
+function Resolve-Qemu {
+    foreach ($name in @('qemu-system-x86_64.exe', 'qemu-system-x86_64')) {
+        $command = Get-Command $name -ErrorAction SilentlyContinue
+        if ($command) { return $command.Source }
+    }
+    $dirs = New-Object System.Collections.Generic.List[string]
+    if ($env:ProgramFiles)        { $dirs.Add((Join-Path $env:ProgramFiles 'qemu')) }
+    if (${env:ProgramFiles(x86)}) { $dirs.Add((Join-Path ${env:ProgramFiles(x86)} 'qemu')) }
+    if ($env:USERPROFILE)         { $dirs.Add((Join-Path $env:USERPROFILE 'qemu')) }
+    $dirs.Add('C:\qemu')
+    foreach ($dir in $dirs) {
+        if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+        $exe = Join-Path $dir 'qemu-system-x86_64.exe'
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
+        if (-not (($env:PATH -split ';') -contains $dir)) { $env:PATH = '{0};{1}' -f $dir, $env:PATH }
+        return $exe
+    }
+    return $null
+}
+
+function Find-QnxImage {
+    if ($Image) { return $Image }
+    if ($env:QNX_IMAGE_PATH) { return $env:QNX_IMAGE_PATH }
+    $imagesDir = Join-Path $RepoRoot 'images'
+    if (Test-Path -LiteralPath $imagesDir -PathType Container) {
+        $found = Get-ChildItem -LiteralPath $imagesDir -File -ErrorAction SilentlyContinue |
+                 Where-Object { @('.vmdk', '.img', '.qcow2', '.ifs') -contains $_.Extension } |
+                 Sort-Object Name | Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
+    return $null
+}
+
+$Qemu = Resolve-Qemu
+if (-not $Qemu) {
+    if ($DryRun) {
+        $Qemu = 'qemu-system-x86_64.exe'
+    } else {
+        Write-Host @'
+error: qemu-system-x86_64.exe not found in PATH.
+
+Install QEMU for Windows (qemu.weilnetz.de) and either add
+C:\Program Files\qemu to PATH or keep the default install location -
+scripts\win\verify-env.ps1 adds it to PATH for the session.
+'@
+        Stop-WithError 4 'qemu-system-x86_64.exe not found in PATH'
+    }
+}
+
+$MissingImage = $false
+if (-not $Image) { $Image = Find-QnxImage }
+if (-not $Image -or -not (Test-Path -LiteralPath $Image -PathType Leaf)) {
+    if ($DryRun) {
+        $MissingImage = $true
+        $Image = '<path\to\qnx800-x86_64.vmdk>'
+    } else {
+        Stop-WithError 3 @"
+no QNX 8.0 target image found.
+
+Build one first:
+
+  .\scripts\win\build-qnx-image.ps1
+
+or point -Image / `$env:QNX_IMAGE_PATH at an existing image, for example the
+QNX 8.0 Quick Start Target Image. Disk images are never committed.
+"@
+    }
+}
+
+# --- build the command -----------------------------------------------------
+$format = 'raw'
+if (-not $MissingImage) {
+    switch ([System.IO.Path]::GetExtension($Image).ToLowerInvariant()) {
+        '.vmdk'  { $format = 'vmdk' }
+        '.qcow2' { $format = 'qcow2' }
+        '.img'   { $format = 'raw' }
+        '.raw'   { $format = 'raw' }
+        '.hdd'   { $format = 'raw' }
+        '.iso'   { $format = 'raw' }
+        '.ifs'   { $format = 'kernel' }
+        default  { Stop-WithError 5 ("unsupported image format: {0} (expected .img, .vmdk, .qcow2, .iso or .ifs)" -f $Image) }
+    }
+}
+
+$arguments = New-Object System.Collections.Generic.List[string]
+$arguments.Add('-name');    $arguments.Add('qnx800')
+$arguments.Add('-m');       $arguments.Add($Ram)
+$arguments.Add('-smp');     $arguments.Add("$Cpus")
+$arguments.Add('-netdev');  $arguments.Add("user,id=net0,hostfwd=tcp::$SshPort-:22,hostfwd=tcp::$AppPort-:8000")
+$arguments.Add('-device');  $arguments.Add('virtio-net-pci,netdev=net0')
+
+if ($format -eq 'kernel') {
+    $arguments.Add('-kernel'); $arguments.Add($Image)
+} elseif ($format -eq 'raw' -and [System.IO.Path]::GetExtension($Image).ToLowerInvariant() -eq '.iso') {
+    $arguments.Add('-drive'); $arguments.Add("file=$Image,format=raw,media=cdrom")
+} else {
+    $arguments.Add('-drive')
+    $arguments.Add("file=$Image,format=$format,if=ide,index=0")
+}
+
+if ($Headless) {
+    $arguments.Add('-display'); $arguments.Add('none')
+    $arguments.Add('-serial');  $arguments.Add("tcp:127.0.0.1:$SerialPort,server,nowait")
+} else {
+    $arguments.Add('-serial');  $arguments.Add('mon:stdio')
+}
+
+if ($ExtraArgs) {
+    foreach ($extra in ($ExtraArgs -split '\s+')) {
+        if ($extra) { $arguments.Add($extra) }
+    }
+}
+
+$commandLine = (@($Qemu) + $arguments) | ForEach-Object { ConvertTo-QuotedArgument $_ }
+$commandLine = $commandLine -join ' '
+
+if ($DryRun) {
+    if ($MissingImage) { Write-Host 'warning: no image found; showing the command with a placeholder path' -ForegroundColor Yellow }
+    Write-Host $commandLine
+    exit 0
+}
+
+Write-Host '== booting QNX 8.0 under QEMU (Windows) =='
+Write-Host ("   image : {0}" -f $Image)
+Write-Host ("   ram   : {0}   cpus: {1}   headless: {2}" -f $Ram, $Cpus, [bool]$Headless)
+Write-Host ("   ssh   : ssh -p {0} root@localhost" -f $SshPort)
+Write-Host ("   app   : http://localhost:{0}/" -f $AppPort)
+if ($Headless) {
+    Write-Host ("   serial: tcp:127.0.0.1:{0}" -f $SerialPort)
+} else {
+    Write-Host '   quit  : close the QEMU window, or Ctrl-C in this console'
+}
+Write-Host ''
+
+& $Qemu @arguments
+exit $LASTEXITCODE
