@@ -4,6 +4,39 @@ QNX 8.0 targets run under QEMU with a QNX-built boot image (`procnto-smp` + `sta
 an `.ifs` or a disk image). The VM disk image itself is **never committed** — `images/` is
 in `.gitignore`.
 
+## 0. One-command smoke test (fast path)
+
+With the SDK and QEMU installed locally, `git pull` and then:
+
+```bash
+./scripts/smoke-test.sh
+```
+
+It chains everything below: sources the SDK env if needed, runs `verify-env.sh --strict`,
+`make` + `file build/hello_qnx`, builds `images/qnx800-x86_64.vmdk` only when it is missing,
+boots `run-qemu.sh` headless on a FIFO, waits for the `#` prompt, starts `/system/bin/sshd`
+with a `UsePAM no` config, pipes `build/hello_qnx` in over SSH (no `scp -O`/`sftp-server`
+dependency) and runs it, printing the guest's output.
+
+| Flag / variable | Effect |
+| --- | --- |
+| `--rebuild-image` | force `build-qnx-image.sh --clean` before booting |
+| `--timeout SECONDS` (`QNX_BOOT_TIMEOUT`, default `180`) | how long to wait for the `#` prompt; slow/TCG hosts need more |
+| `--dry-run` (`-n`) | print every command, execute nothing |
+| `QNX_SSH_PORT` (default `2222`) | forwarded SSH port |
+| `QNX_IMAGE_PATH` | boot a specific image instead of `images/qnx800-x86_64.vmdk` |
+
+Its `EXIT/INT/TERM` trap kills the QEMU child and deletes `/tmp/qnx-serial.*` and
+`/tmp/qnx.pid`, so an interrupted run never leaves an orphan VM. The serial transcript is
+kept at `/tmp/qnx-serial.log` for the duration of the run (copy anything you need as
+evidence before it exits).
+
+Exit codes: `0` pass, `3` SDK env missing, `4` `verify-env --strict` failed, `5` no QNX
+binary, `6` image build failed, `7` no `#` prompt, `8` SSH unreachable/transfer failed,
+`9` the guest program failed.
+
+Everything below is the manual equivalent, for when a step needs debugging.
+
 ## 1. Build the QEMU target image
 
 ```bash
