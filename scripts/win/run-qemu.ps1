@@ -29,6 +29,11 @@
 .PARAMETER Cpus
     vCPU count for -smp. Default 2.
 
+.PARAMETER Cpu
+    CPU model for -cpu. Default $env:QNX_QEMU_CPU, else 'max'. QEMU's legacy
+    default (qemu64) stalls QNX 8.0 right after the boot loader prints the .ifs
+    name, before the serial console comes up; 'max' boots cleanly.
+
 .PARAMETER Headless
     Pass -display none and -serial tcp:127.0.0.1:<SerialPort>,server,nowait.
 
@@ -62,6 +67,7 @@ param(
     [string]$Image,
     [string]$Ram = '2048M',
     [int]$Cpus = 2,
+    [string]$Cpu = $(if ($env:QNX_QEMU_CPU) { $env:QNX_QEMU_CPU } else { 'max' }),
     [switch]$Headless,
     [int]$SerialPort = 4444,
     [int]$SshPort = 2222,
@@ -175,6 +181,7 @@ $arguments = New-Object System.Collections.Generic.List[string]
 $arguments.Add('-name');    $arguments.Add('qnx800')
 $arguments.Add('-m');       $arguments.Add($Ram)
 $arguments.Add('-smp');     $arguments.Add("$Cpus")
+$arguments.Add('-cpu');     $arguments.Add($Cpu)
 $arguments.Add('-netdev');  $arguments.Add("user,id=net0,hostfwd=tcp::$SshPort-:22,hostfwd=tcp::$AppPort-:8000")
 $arguments.Add('-device');  $arguments.Add('virtio-net-pci,netdev=net0')
 
@@ -211,7 +218,7 @@ if ($DryRun) {
 
 Write-Host '== booting QNX 8.0 under QEMU (Windows) =='
 Write-Host ("   image : {0}" -f $Image)
-Write-Host ("   ram   : {0}   cpus: {1}   headless: {2}" -f $Ram, $Cpus, [bool]$Headless)
+Write-Host ("   ram   : {0}   cpus: {1}   cpu: {2}   headless: {3}" -f $Ram, $Cpus, $Cpu, [bool]$Headless)
 Write-Host ("   ssh   : ssh -p {0} root@localhost" -f $SshPort)
 Write-Host ("   app   : http://localhost:{0}/" -f $AppPort)
 if ($Headless) {

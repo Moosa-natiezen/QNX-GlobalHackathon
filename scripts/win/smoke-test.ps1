@@ -147,6 +147,9 @@ function New-QemuArguments {
     $arguments.Add('-name');    $arguments.Add('qnx800')
     $arguments.Add('-m');       $arguments.Add('2048M')
     $arguments.Add('-smp');     $arguments.Add('2')
+    # QNX 8.0 x86_64 stalls on QEMU's legacy qemu64 default before the serial
+    # console comes up, so ask for the widest CPU model available.
+    $arguments.Add('-cpu');     $arguments.Add($(if ($env:QNX_QEMU_CPU) { $env:QNX_QEMU_CPU } else { 'max' }))
     $arguments.Add('-netdev');  $arguments.Add("user,id=net0,hostfwd=tcp::$Ssh-:22,hostfwd=tcp::8000-:8000")
     $arguments.Add('-device');  $arguments.Add('virtio-net-pci,netdev=net0')
     if ($Format -eq 'kernel') {
@@ -384,8 +387,14 @@ try {
         '/system/bin/sshd -f /data/home/root/sshd_config'
     )
     if ($DryRun) {
+        Write-Dry 'guest> (newline)   # flush the pending # prompt first'
         foreach ($command in $guestCommands) { Write-Dry "guest> $command" }
     } else {
+        # The '#' prompt line is still pending in the guest's line discipline;
+        # send a bare newline so the shell is back at a fresh prompt and the
+        # first sshd command is not swallowed as part of the boot output.
+        Send-SerialLine -Stream $stream -Text ''
+        Start-Sleep -Milliseconds 300
         foreach ($command in $guestCommands) {
             Write-Info "guest> $command"
             Send-SerialLine -Stream $stream -Text $command

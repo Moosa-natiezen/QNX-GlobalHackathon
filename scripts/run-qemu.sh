@@ -12,13 +12,14 @@
 #   QNX_IMAGE_PATH  QNX 8.0 target image (.img/.vmdk/.qcow2/.ifs) [auto-detected]
 #   QNX_RAM         2048M
 #   QNX_CPUS        2
+#   QNX_QEMU_CPU    max   (-cpu model; qemu64 stalls QNX 8.0 before serial init)
 #   HEADLESS        1  (0 = open a graphical window)
 #   QNX_SSH_PORT    2222
 #   QNX_APP_PORT    8000
 #   QNX_EXTRA_ARGS  extra arguments appended verbatim to the qemu command
 #
-#   -i|--image PATH   --ram SIZE   --cpus N   --ssh-port P   --app-port P
-#   --gui | --headless | -n|--dry-run | -h|--help
+#   -i|--image PATH   --ram SIZE   --cpus N   --cpu MODEL   --ssh-port P
+#   --app-port P   --gui | --headless | -n|--dry-run | -h|--help
 #
 # Exit codes: 0 ok | 2 bad usage | 3 target image missing | 4 QEMU missing
 #             5 unsupported image format
@@ -28,6 +29,7 @@ set -o pipefail
 QNX_IMAGE_PATH="${QNX_IMAGE_PATH:-}"
 QNX_RAM="${QNX_RAM:-2048M}"
 QNX_CPUS="${QNX_CPUS:-2}"
+QNX_QEMU_CPU="${QNX_QEMU_CPU:-max}"
 HEADLESS="${HEADLESS:-1}"
 QNX_SSH_PORT="${QNX_SSH_PORT:-2222}"
 QNX_APP_PORT="${QNX_APP_PORT:-8000}"
@@ -36,13 +38,14 @@ DRY_RUN=0
 
 die() { local code="$1"; shift; printf 'error: %s\n' "$*" >&2; exit "$code"; }
 
-usage() { sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,26p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         -i|--image)     [ $# -ge 2 ] || die 2 "--image needs a path"; QNX_IMAGE_PATH="$2"; shift 2 ;;
         --ram)          [ $# -ge 2 ] || die 2 "--ram needs a size"; QNX_RAM="$2"; shift 2 ;;
         --cpus)         [ $# -ge 2 ] || die 2 "--cpus needs a count"; QNX_CPUS="$2"; shift 2 ;;
+        --cpu)          [ $# -ge 2 ] || die 2 "--cpu needs a model"; QNX_QEMU_CPU="$2"; shift 2 ;;
         --ssh-port)     [ $# -ge 2 ] || die 2 "--ssh-port needs a port"; QNX_SSH_PORT="$2"; shift 2 ;;
         --app-port)     [ $# -ge 2 ] || die 2 "--app-port needs a port"; QNX_APP_PORT="$2"; shift 2 ;;
         --gui|--headful) HEADLESS=0; shift ;;
@@ -121,6 +124,7 @@ args=(
     -name "qnx800"
     -m "$QNX_RAM"
     -smp "$QNX_CPUS"
+    -cpu "$QNX_QEMU_CPU"
     -netdev "user,id=net0,hostfwd=tcp::${QNX_SSH_PORT}-:22,hostfwd=tcp::${QNX_APP_PORT}-:8000"
     -device "virtio-net-pci,netdev=net0"
 )
@@ -156,8 +160,9 @@ else
     args+=(-serial mon:stdio)
 fi
 
-# No -machine/-cpu overrides on purpose: the QNX 8.0 target image ships its own
-# BSP and boots on the QEMU defaults (q35 + qemu64) that QNX documents.
+# QNX 8.0 x86_64 needs -cpu max: with QEMU's legacy default (qemu64) the guest
+# stalls right after "QNX v1.2d Boot Loader: qnx_sdp.ifs ...", before the serial
+# console is initialized. The machine type is left at the QEMU default (q35).
 
 if [ -n "$QNX_EXTRA_ARGS" ]; then
     # Deliberate word splitting: QNX_EXTRA_ARGS is a flag list, not a filename.
@@ -175,7 +180,7 @@ fi
 
 printf '== booting QNX 8.0 under QEMU ==\n'
 printf '   image : %s\n' "$QNX_IMAGE_PATH"
-printf '   ram   : %s   cpus: %s   headless: %s\n' "$QNX_RAM" "$QNX_CPUS" "$HEADLESS"
+printf '   ram   : %s   cpus: %s   cpu: %s   headless: %s\n' "$QNX_RAM" "$QNX_CPUS" "$QNX_QEMU_CPU" "$HEADLESS"
 printf '   ssh   : ssh -p %s root@localhost\n' "$QNX_SSH_PORT"
 printf '   app   : http://localhost:%s/\n' "$QNX_APP_PORT"
 printf '   quit  : Ctrl-A then X\n\n'
