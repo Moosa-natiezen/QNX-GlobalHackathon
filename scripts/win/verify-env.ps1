@@ -10,6 +10,10 @@
     QNX_HOST, QNX_TARGET, `qcc.exe -V`, mkqnximage, make and
     qemu-system-x86_64.exe.
 
+    When QNX_HOST and QNX_TARGET already point at existing directories the
+    import is skipped, so running this script again (as smoke-test.ps1 does in
+    its second step) never re-executes the batch file in a fresh cmd.exe.
+
     Dot-source it (note the leading dot) to keep the environment in your shell
     for later commands:
 
@@ -93,6 +97,9 @@ function Find-QnxSdk {
     if ($env:QNX_SDP_ENV)  { $candidates.Add((Split-Path -Parent $env:QNX_SDP_ENV)) }
     if ($env:QNX_SDP_ROOT) { $candidates.Add($env:QNX_SDP_ROOT) }
     if ($env:QNX_SDP_DIR)  { $candidates.Add($env:QNX_SDP_DIR) }
+    # An already-active environment names the install root indirectly:
+    # QNX_TARGET is <root>\target\qnx800, so two levels up holds qnxsdp-env.bat.
+    if ($env:QNX_TARGET)   { $candidates.Add((Split-Path -Parent (Split-Path -Parent $env:QNX_TARGET))) }
     if ($env:USERPROFILE)  { $candidates.Add((Join-Path $env:USERPROFILE 'qnx800')) }
 
     foreach ($path in @('C:\qnx800', 'D:\qnx800', 'C:\QNX\qnx800', 'D:\QNX\qnx800', 'C:\Program Files\qnx800')) {
@@ -108,9 +115,9 @@ function Find-QnxSdk {
 }
 
 # Import the environment a .bat sets into this PowerShell session.
-# `call "<bat>" >nul && set` runs the SDK script in one cmd.exe process and
-# prints that process's environment; every KEY=VALUE is then applied to the
-# .NET process block, which is what $env: and child processes read.
+# `call "<bat>" >nul & set` runs the SDK script in one cmd.exe process and prints
+# that process's environment; every KEY=VALUE is then applied to the .NET process
+# block, which is what $env: and child processes read.
 function Import-QnxEnvironment {
     param([Parameter(Mandatory = $true)][string]$BatPath)
 
@@ -119,9 +126,15 @@ function Import-QnxEnvironment {
     # The argument string is assigned raw, not passed through PowerShell's
     # native-command quoting, so the nested quotes reach cmd.exe unchanged
     # (/s makes cmd strip only the outer pair).
+    #
+    # '&' rather than '&&': the stock QNX 8.0 qnxsdp-env.bat switches echo back
+    # on mid-script and finishes with `if exist %LICENSE_SCRIPT% %LICENSE_SCRIPT%`,
+    # which can leave a non-zero ERRORLEVEL on Windows PowerShell 5.1 even though
+    # every variable was set. With '&' the `set` dump always runs, so the import
+    # is judged by the variables it produces, not by the batch file's exit status.
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName               = $comspec
-    $psi.Arguments              = '/d /s /c "call ""{0}"" >nul 2>&1 && set"' -f $BatPath
+    $psi.Arguments              = '/d /s /c "call ""{0}"" >nul 2>&1 & set"' -f $BatPath
     $psi.UseShellExecute        = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError  = $false
@@ -130,14 +143,14 @@ function Import-QnxEnvironment {
     $process = [System.Diagnostics.Process]::Start($psi)
     $text    = $process.StandardOutput.ReadToEnd()
     $process.WaitForExit()
-    if ($process.ExitCode -ne 0) { return $false }
 
     $applied = 0
     foreach ($line in ($text -split "`r?`n")) {
-        # cmd.exe's per-drive cwd variables start with '=' and are not real
-        # environment entries; the name pattern below skips them.
-        if ($line -match '^(?<name>[^=]+)=(?<value>.*)$') {
-            [Environment]::SetEnvironmentVariable($Matches['name'], $Matches['value'], 'Process')
+        # Only real environment entries survive this filter: cmd.exe also emits
+        # its per-drive cwd variables (they start with '=') and, because the
+        # SDK script re-enables echo, its own command lines.
+        if ($line -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+            [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
             $applied++
         }
     }
@@ -145,7 +158,10 @@ function Import-QnxEnvironment {
 
     # $env:PATH is a cached view of the process block; refresh it.
     $env:PATH = [Environment]::GetEnvironmentVariable('PATH', 'Process')
-    return $true
+
+    # The import worked when the two variables the rest of the toolchain hangs
+    # off are now populated, whatever the batch file's exit status was.
+    return [bool]($env:QNX_HOST -and $env:QNX_TARGET)
 }
 
 function Resolve-Qemu {
@@ -221,19 +237,35 @@ function Invoke-EnvCheck {
     Write-Ok "SDK root found: $root"
 
     $bat = Join-Path $root 'qnxsdp-env.bat'
+
+    # Re-importing is pointless when the environment is already live (an earlier
+    # dot-source of this script, a shell profile, or build-qnx-image.ps1 did it).
+    $envActive = [bool](
+        $env:QNX_HOST -and (Test-Path -LiteralPath $env:QNX_HOST -PathType Container) -and
+        $env:QNX_TARGET -and (Test-Path -LiteralPath $env:QNX_TARGET -PathType Container)
+    )
+
     if ($DryRun) {
-        Write-Dry ('cmd.exe /d /s /c "call "{0}" >nul 2>&1 && set"   # import into this session' -f $bat)
-        Write-Dry 'map every KEY=VALUE to the process environment (QNX_HOST, QNX_TARGET, PATH, ...)'
+        if ($envActive) {
+            Write-Ok 'QNX environment already active (qnxsdp-env.bat is not re-imported)'
+        } else {
+            Write-Dry ('cmd.exe /d /s /c "call ""{0}"" >nul 2>&1 & set"   # import into this session' -f $bat)
+            Write-Dry 'map every KEY=VALUE to the process environment (QNX_HOST, QNX_TARGET, PATH, ...)'
+        }
         Write-Dry 'add C:\Program Files\qemu to PATH when qemu-system-x86_64.exe is missing'
         Write-Dry 'check QNX_HOST, QNX_TARGET, qcc.exe -V, ntox86_64-gcc.exe, mkqnximage, make, qemu-system-x86_64.exe'
         Write-Ok 'dry run complete - nothing was imported or executed'
         return 0
     }
 
-    Write-Info "importing $bat"
-    if (-not (Import-QnxEnvironment -BatPath $bat)) {
-        Write-Fail "importing $bat failed - run it in cmd.exe to see the error"
-        return 2
+    if ($envActive) {
+        Write-Ok 'QNX environment already active'
+    } else {
+        Write-Info "importing $bat"
+        if (-not (Import-QnxEnvironment -BatPath $bat)) {
+            Write-Fail "importing $bat failed - it did not set QNX_HOST and QNX_TARGET (run it in cmd.exe to see the error)"
+            return 2
+        }
     }
 
     if ($env:QNX_HOST -and (Test-Path -LiteralPath $env:QNX_HOST -PathType Container)) {
