@@ -6,15 +6,21 @@
 #   make                             # -> build/hello_qnx  (QNX x86_64 ELF)
 #   make clean
 #
-# Native Windows (cmd.exe, QNX SDP 8.0 for Windows + GNU make.exe):
-#   powershell -ExecutionPolicy Bypass -File scripts\win\verify-env.ps1
-#   make
+# Native Windows (QNX SDP 8.0 for Windows + GNU make.exe):
+#   . .\scripts\win\verify-env.ps1   # PowerShell: sets QNX_HOST / QNX_TARGET
+#   make                             # from cmd.exe or Git Bash, both work
 #
 # Override the variant with:  make QNX_ARCH=gcc_ntoaarch64
 #
-# The recipes branch on $(OS): on Windows make runs cmd.exe, where `mkdir -p`,
-# `rm -rf`, `test -z`, `command -v` and `file` are not available, so the
-# Windows branch uses `if not exist ... mkdir`, `rmdir /s /q` and `where`.
+# WHICH SHELL RUNS THE RECIPES
+# GNU make on Windows runs sh.exe when it finds one in PATH (Git for Windows
+# ships /usr/bin/sh) and cmd.exe otherwise, whatever shell you typed `make` in.
+# So every recipe below is selected from the shell make actually uses
+# ($(SHELL)), never from $(OS) alone: `if not defined ...` is never handed to
+# /usr/bin/sh, and `command -v` is never handed to cmd.exe.
+#
+# The QNX environment is validated with make's own ifndef/$(error), which needs
+# no shell at all, so the diagnostic is identical in every shell.
 # ---------------------------------------------------------------------------
 
 QNX_ARCH ?= gcc_ntox86_64
@@ -29,42 +35,58 @@ endif
 
 CFLAGS  ?= -V$(QNX_ARCH) -g -O2 -Wall -Wextra -D_QNX_SOURCE
 LDFLAGS ?=
+OBJDUMP ?= ntox86_64-objdump
 
-# --- host shell differences -------------------------------------------------
-ifeq ($(OS),Windows_NT)
-WIN := 1
-MKDIR_BUILD  = if not exist "$(BUILD_DIR)" mkdir "$(BUILD_DIR)"
-REMOVE_BUILD = if exist "$(BUILD_DIR)" rmdir /s /q "$(BUILD_DIR)"
-SHOW_BINARY  = file "$(TARGET)" 2>nul || echo [INFO] file.exe is not in PATH - inspect with: ntox86_64-objdump -p "$(TARGET)"
+# --- which shell will run the recipes ---------------------------------------
+# /bin/sh, bash, dash, zsh, and Git for Windows' C:/.../usr/bin/sh.exe all end
+# in something containing "sh"; cmd.exe does not.
+ifneq (,$(findstring sh,$(notdir $(SHELL))))
+POSIX_SH := 1
 else
-WIN := 0
+POSIX_SH := 0
+endif
+
+# --- QNX environment gate (pure make syntax, no shell) ----------------------
+# Checked at parse time for build goals only, so `make clean` still works on a
+# machine without the SDK.
+BUILD_GOALS := $(filter-out clean,$(or $(MAKECMDGOALS),all))
+
+ifneq (,$(BUILD_GOALS))
+ifndef QNX_HOST
+$(error QNX SDP 8.0 environment is not sourced - QNX_HOST is unset. Linux/WSL/macOS: source scripts/verify-env.sh | Windows: . ./scripts/win/verify-env.ps1)
+endif
+ifndef QNX_TARGET
+$(error QNX SDP 8.0 environment is not sourced - QNX_TARGET is unset. Linux/WSL/macOS: source scripts/verify-env.sh | Windows: . ./scripts/win/verify-env.ps1)
+endif
+endif
+
+# --- per-shell recipe fragments --------------------------------------------
+ifeq ($(POSIX_SH),1)
 MKDIR_BUILD  = mkdir -p "$(BUILD_DIR)"
 REMOVE_BUILD = rm -rf "$(BUILD_DIR)"
-SHOW_BINARY  = file "$(TARGET)" 2>/dev/null || true
+CHECK_TOOL   = command -v $(CC) >/dev/null 2>&1 || { \
+	  echo "error: '$(CC)' is not in PATH - QNX SDP 8.0 toolchain missing." >&2; \
+	  echo "       run: source scripts/verify-env.sh   (Windows: . ./scripts/win/verify-env.ps1)" >&2; \
+	  exit 1; }
+SHOW_BINARY  = if command -v file >/dev/null 2>&1; then file "$(TARGET)"; \
+	  else echo "[INFO] 'file' is not available - inspect with: $(OBJDUMP) -p \"$(TARGET)\""; fi
+else
+MKDIR_BUILD  = if not exist "$(BUILD_DIR)" mkdir "$(BUILD_DIR)"
+REMOVE_BUILD = if exist "$(BUILD_DIR)" rmdir /s /q "$(BUILD_DIR)"
+CHECK_TOOL   = where $(CC) >nul 2>&1 || (echo error: '$(CC)' is not in PATH - QNX SDP 8.0 toolchain missing. & echo        run: powershell -ExecutionPolicy Bypass -File scripts\win\verify-env.ps1 & exit /b 1)
+SHOW_BINARY  = where file >nul 2>&1 && file "$(TARGET)" || echo [INFO] 'file' is not in PATH - inspect with: $(OBJDUMP) -p "$(TARGET)"
 endif
 
 .PHONY: all clean check-env verify
 all: check-env $(TARGET)
 
-ifeq ($(WIN),1)
-# Fail with a pointer to the SDK instead of a bare "qcc: command not found".
+# $(info ...) prints without starting a shell, so the summary is byte-identical
+# under /usr/bin/sh and cmd.exe.
 check-env:
-	@if not defined QNX_HOST (echo error: QNX SDP 8.0 environment is not sourced - QNX_HOST is unset. & echo        run: powershell -ExecutionPolicy Bypass -File scripts\win\verify-env.ps1 & exit /b 1)
-	@if not defined QNX_TARGET (echo error: QNX SDP 8.0 environment is not sourced - QNX_TARGET is unset. & echo        run: powershell -ExecutionPolicy Bypass -File scripts\win\verify-env.ps1 & exit /b 1)
-	@where $(CC) >nul 2>&1 || (echo error: '$(CC)' not found in PATH - QNX SDP 8.0 toolchain missing. & echo        run: powershell -ExecutionPolicy Bypass -File scripts\win\verify-env.ps1 & exit /b 1)
-else
-check-env:
-	@if [ -z "$$QNX_TARGET" ] || [ -z "$$QNX_HOST" ]; then \
-	  echo "error: QNX SDP 8.0 environment is not sourced (QNX_HOST/QNX_TARGET are empty)." >&2; \
-	  echo "       run: source scripts/verify-env.sh" >&2; \
-	  echo "       SDK expected at \$$HOME/qnx800, or set QNX_SDP_ROOT to the install root." >&2; \
-	  exit 1; \
-	fi
-	@command -v $(CC) >/dev/null 2>&1 || { \
-	  echo "error: '$(CC)' not found in PATH — QNX SDP 8.0 toolchain missing." >&2; \
-	  echo "       run: source scripts/verify-env.sh   (SDK at \$$HOME/qnx800)" >&2; \
-	  exit 1; }
-endif
+	$(info QNX_HOST   = $(QNX_HOST))
+	$(info QNX_TARGET = $(QNX_TARGET))
+	$(info CC         = $(CC))
+	@$(CHECK_TOOL)
 
 $(TARGET): $(SRC) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
@@ -75,17 +97,20 @@ $(BUILD_DIR):
 	@$(MKDIR_BUILD)
 
 # Re-check the produced binary really is a QNX Neutrino ELF.
-ifeq ($(WIN),1)
+ifeq ($(POSIX_SH),1)
 verify: $(TARGET)
-	@echo verify: cmd.exe has no 'case'; check the ELF header with ntox86_64-objdump -p "$(TARGET)"
-	@$(SHOW_BINARY)
+	@if command -v file >/dev/null 2>&1; then \
+	  case "$$(file -b "$(TARGET)")" in \
+	    *QNX*) echo "OK: $(TARGET) is a QNX Neutrino binary" ;; \
+	    *) echo "error: $(TARGET) is not a QNX Neutrino binary" >&2; exit 1 ;; \
+	  esac; \
+	else \
+	  echo "[INFO] 'file' is not available - check the ELF header with: $(OBJDUMP) -p \"$(TARGET)\"" >&2; \
+	fi
 else
 verify: $(TARGET)
-	@file $(TARGET)
-	@case "$$(file -b $(TARGET))" in \
-	  *QNX*) echo "OK: $(TARGET) is a QNX Neutrino binary" ;; \
-	  *) echo "error: $(TARGET) is not a QNX Neutrino binary" >&2; exit 1 ;; \
-	esac
+	@echo verify: cmd.exe has no 'case'; check the ELF header with $(OBJDUMP) -p "$(TARGET)"
+	@$(SHOW_BINARY)
 endif
 
 clean:

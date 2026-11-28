@@ -146,10 +146,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win\smoke-test.ps1
 | `scripts\win\run-qemu.ps1` | boot the image with user-mode networking (`ssh` on 2222, guest app on 8000), `-Headless` for a TCP serial console |
 | `scripts\win\smoke-test.ps1` | build + image + headless boot + serial sshd setup + `ssh` stdin transfer and run of `build\hello_qnx` |
 
-The `Makefile` is cross-platform: with `$(OS)` = `Windows_NT` it uses
-`if not exist … mkdir` and `rmdir /s /q` instead of `mkdir -p` and `rm -rf`, and
-`where` instead of `command -v`/`test`, so `make` works from `cmd.exe`, PowerShell
-and Git Bash once `verify-env.ps1` has been dot-sourced in that shell.
+The `Makefile` picks its recipes from the shell GNU make actually uses, not from the
+OS alone: on Windows make runs Git for Windows' `/usr/bin/sh` whenever `sh.exe` is in
+`PATH` (and `cmd.exe` otherwise), so it emits `mkdir -p`/`rm -rf`/`command -v` for a
+POSIX shell and `if not exist … mkdir`/`rmdir /s /q`/`where` for `cmd.exe`. The QNX
+environment itself is validated with make's own `ifndef`/`$(error)`, which needs no
+shell at all — `make` works from `cmd.exe`, PowerShell and Git Bash, and `make clean`
+still works before the SDK is sourced.
 
 ### 2. Boot QNX 8.0 under QEMU
 
