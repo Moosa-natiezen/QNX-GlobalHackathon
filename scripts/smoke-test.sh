@@ -10,7 +10,8 @@
 #   3. make -> build/hello_qnx, then print `file build/hello_qnx`
 #   4. reuse images/qnx800-x86_64.vmdk, or build it with scripts/build-qnx-image.sh
 #   5. boot scripts/run-qemu.sh headless on a FIFO (/tmp/qnx-serial.in) with the
-#      serial console logged to /tmp/qnx-serial.log, wait for the QNX '#' prompt
+#      serial console logged to /tmp/qnx-serial.log, wait for 'Startup complete'
+#      (a '#' on its own appears mid-boot, before the root shell is ready)
 #   6. in the guest: create host keys if missing, write a UsePAM no sshd_config,
 #      start /system/bin/sshd -f /data/home/root/sshd_config
 #   7. pipe build/hello_qnx over ssh (no scp -O / sftp-server dependency), then
@@ -19,7 +20,7 @@
 # Configuration:
 #   QNX_IMAGE_PATH    image to boot            [images/qnx800-x86_64.vmdk]
 #   QNX_SSH_PORT      forwarded ssh port      [2222]
-#   QNX_BOOT_TIMEOUT  seconds to wait for '#' [180]
+#   QNX_BOOT_TIMEOUT  seconds to wait for 'Startup complete' [180]
 #
 # Flags:
 #   --rebuild-image     rebuild the image first (build-qnx-image.sh --clean)
@@ -29,7 +30,7 @@
 #
 # Exit codes: 0 ok | 2 bad usage | 3 QNX env missing | 4 verify-env failed
 #             5 build produced no QNX binary | 6 image build failed
-#             7 no QNX prompt / QEMU died | 8 ssh unreachable or transfer failed
+#             7 no 'Startup complete' / QEMU died | 8 ssh unreachable or transfer failed
 #             9 guest program failed
 #
 # A trap on EXIT/INT/TERM always terminates the QEMU child and removes
@@ -64,14 +65,14 @@ usage: ./scripts/smoke-test.sh [--rebuild-image] [--timeout SECONDS] [--dry-run]
 
   --rebuild-image     run scripts/build-qnx-image.sh --clean before booting
                       (otherwise an existing images/qnx800-x86_64.vmdk is reused)
-  --timeout SECONDS   how long to wait for the QNX '#' prompt (default 180)
+  --timeout SECONDS   how long to wait for 'Startup complete' (default 180)
   -n, --dry-run       print every command without running anything, exit 0
   -h, --help          this text
 
 environment:
   QNX_IMAGE_PATH      image to boot            [images/qnx800-x86_64.vmdk]
   QNX_SSH_PORT        forwarded ssh port       [2222]
-  QNX_BOOT_TIMEOUT    seconds to wait for '#'  [180]
+  QNX_BOOT_TIMEOUT    seconds to wait for 'Startup complete'  [180]
 
 Requires the QNX SDP 8.0 (QNX_HOST/QNX_TARGET, qcc, mkqnximage) and
 qemu-system-x86_64 on this machine. Serial log: /tmp/qnx-serial.log
@@ -200,7 +201,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
     dry "rm -f $SERIAL_IN $SERIAL_LOG && mkfifo $SERIAL_IN"
     dry "./scripts/run-qemu.sh ${_qemu_args[*]} < $SERIAL_IN > $SERIAL_LOG 2>&1 &   # pid -> $PID_FILE"
     dry "exec 3<>$SERIAL_IN   # read-write open: never blocks, never sends EOF"
-    dry "wait up to ${TIMEOUT}s for '^#' in $SERIAL_LOG"
+    dry "wait up to ${TIMEOUT}s for 'Startup complete' in $SERIAL_LOG"
+    dry "send newline and wait 1000 ms for the root shell prompt"
 else
     rm -f "$SERIAL_IN" "$SERIAL_LOG"
     mkfifo "$SERIAL_IN" || die 7 "could not create the serial FIFO $SERIAL_IN"
@@ -217,22 +219,32 @@ else
     # its end, and a plain write end would also keep the console from seeing EOF.
     exec 3<>"$SERIAL_IN"
 
-    info "waiting for the QNX '#' root prompt (timeout ${TIMEOUT}s)"
+    # '#' alone is not readiness: QNX 8.0 prints "# ---> Starting devb" while it
+    # is still booting, before /system, /data, networking or the root shell exist.
+    # 'Startup complete' is printed once boot finishes and the shell is listening.
+    info "waiting for 'Startup complete' (timeout ${TIMEOUT}s)"
     _deadline=$((SECONDS + TIMEOUT))
     _prompt=0
     while [ "$SECONDS" -lt "$_deadline" ]; do
-        if grep -qE '^#' "$SERIAL_LOG" 2>/dev/null; then _prompt=1; break; fi
+        if grep -qF 'Startup complete' "$SERIAL_LOG" 2>/dev/null; then _prompt=1; break; fi
         if ! kill -0 "$QEMU_PID" 2>/dev/null; then
             tail -30 "$SERIAL_LOG" >&2 2>/dev/null
-            die 7 "QEMU exited before the QNX prompt appeared (see $SERIAL_LOG)"
+            die 7 "QEMU exited before 'Startup complete' appeared (see $SERIAL_LOG)"
         fi
         sleep 2
     done
     if [ "$_prompt" -ne 1 ]; then
         tail -30 "$SERIAL_LOG" >&2 2>/dev/null
-        die 7 "no QNX '#' prompt after ${TIMEOUT}s — re-run with --timeout 300 (serial log: $SERIAL_LOG)"
+        die 7 "no 'Startup complete' after ${TIMEOUT}s — re-run with --timeout 300 (serial log: $SERIAL_LOG)"
     fi
-    info "QNX prompt seen after $((SECONDS - (_deadline - TIMEOUT)))s"
+    info "'Startup complete' seen after $((SECONDS - (_deadline - TIMEOUT)))s"
+
+    # Boot is finished and the shell owns the serial line; a bare newline flushes
+    # its prompt so the first command is read cleanly. Everything QEMU writes
+    # lands in $SERIAL_LOG via the redirect, so there is nothing to drain here.
+    printf '\n' >&3
+    sleep 1
+    info "root shell prompt ready"
 fi
 
 # --- 6. sshd in the guest --------------------------------------------------
@@ -245,11 +257,20 @@ _guest_cmds=(
 if [ "$DRY_RUN" -eq 1 ]; then
     for _c in "${_guest_cmds[@]}"; do
         dry "guest> $_c"
+        case "$_c" in
+            *ssh-keygen*) dry "pause ~1500 ms for host key generation" ;;
+        esac
     done
 else
     for _c in "${_guest_cmds[@]}"; do
         info "guest> $_c"
         printf '%s\n' "$_c" >&3
+        case "$_c" in
+            # ssh-keygen -A is slow under TCG; sshd must not start before the
+            # host keys exist or it exits and port 22 never opens.
+            *ssh-keygen*) sleep 1.5 ;;
+            *) sleep 0.3 ;;
+        esac
     done
 fi
 

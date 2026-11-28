@@ -11,7 +11,8 @@
       3. make -> build\hello_qnx
       4. reuse images\qnx800-x86_64.vmdk, or build it with build-qnx-image.ps1
       5. boot QEMU headless with the serial console on tcp:127.0.0.1:<SerialPort>
-         and wait for the QNX '#' prompt
+         and wait for the guest to print 'Startup complete' (a '#' on its own can
+         appear mid-boot, long before the root shell is listening on serial)
       6. in the guest: create host keys if missing, write a UsePAM no
          sshd_config, start /system/bin/sshd -f /data/home/root/sshd_config
       7. pipe build\hello_qnx over ssh (no scp/sftp-server dependency), chmod +x
@@ -23,7 +24,7 @@
     Rebuild the image first with build-qnx-image.ps1 -Clean.
 
 .PARAMETER TimeoutSec
-    Seconds to wait for the QNX '#' prompt. Default 180.
+    Seconds to wait for 'Startup complete' in the serial console. Default 180.
 
 .PARAMETER SshPort
     Host port forwarded to guest :22. Default 2222.
@@ -43,7 +44,7 @@
 .NOTES
     Exit codes: 0 ok | 2 bad usage | 3 QNX env missing | 4 verify-env failed
                 5 build produced no QNX binary | 6 image build failed
-                7 no QNX prompt / QEMU died | 8 ssh unreachable or transfer failed
+                7 no 'Startup complete' / QEMU died | 8 ssh unreachable or transfer failed
                 9 guest program failed
 #>
 [CmdletBinding()]
@@ -200,8 +201,60 @@ function Send-SerialLine {
     $Stream.Flush()
 }
 
-# Reads the serial console until a line starting with '#' (the QNX root prompt).
-function Wait-SerialPrompt {
+# Copies whatever the guest has already written to the serial console into the
+# in-memory log and qnx-serial.log. Short ReadTimeout so a quiet console returns
+# immediately instead of stalling the step that is waiting on ssh.
+function Read-SerialPending {
+    param(
+        [System.Net.Sockets.NetworkStream]$Stream,
+        [System.Text.StringBuilder]$Log
+    )
+
+    if (-not $Stream) { return }
+    $buffer = New-Object byte[] 8192
+    $previousTimeout = $Stream.ReadTimeout
+    try {
+        $Stream.ReadTimeout = 200
+        while ($true) {
+            if ($script:QemuProcess -and $script:QemuProcess.HasExited) { return }
+            $read = 0
+            try {
+                $read = $Stream.Read($buffer, 0, $buffer.Length)
+            } catch {
+                $read = 0
+            }
+            if ($read -le 0) { return }
+            $chunk = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
+            if ($Log) { [void]$Log.Append($chunk) }
+            [System.IO.File]::AppendAllText($SerialLog, $chunk)
+        }
+    } finally {
+        $Stream.ReadTimeout = $previousTimeout
+    }
+}
+
+# Waits the given time while keeping the serial log fed, so guest output and
+# sshd errors land in qnx-serial.log instead of sitting unread on the socket.
+function Wait-SerialQuiet {
+    param(
+        [System.Net.Sockets.NetworkStream]$Stream,
+        [System.Text.StringBuilder]$Log,
+        [Parameter(Mandatory = $true)][int]$Milliseconds
+    )
+
+    $deadline = (Get-Date).AddMilliseconds($Milliseconds)
+    do {
+        Read-SerialPending -Stream $Stream -Log $Log
+        Start-Sleep -Milliseconds 100
+    } while ((Get-Date) -lt $deadline)
+}
+
+# Reads the serial console until the guest reports 'Startup complete'.
+#
+# A '#' alone is NOT readiness: QNX 8.0 prints "# ---> Starting devb" while it
+# is still booting, before /system, /data, networking or the root shell exist,
+# so matching '#' sends the sshd commands to a console with no shell behind it.
+function Wait-SerialStartup {
     param(
         [Parameter(Mandatory = $true)][System.Net.Sockets.NetworkStream]$Stream,
         [Parameter(Mandatory = $true)][int]$TimeoutSec,
@@ -223,7 +276,7 @@ function Wait-SerialPrompt {
             $chunk = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
             [void]$Log.Append($chunk)
             [System.IO.File]::AppendAllText($SerialLog, $chunk)
-            if ($Log.ToString() -match '(?m)^#') { return $true }
+            if ($Log.ToString() -match 'Startup complete') { return $true }
         } else {
             Start-Sleep -Milliseconds 250
         }
@@ -339,7 +392,8 @@ try {
         Write-Dry "Remove-Item $SerialLog, $QemuOutLog, $QemuErrLog"
         Write-Dry ("Start-Process -FilePath {0} -ArgumentList '{1}' -NoNewWindow -PassThru" -f $qemuExe, ($qemuArgs -join ' '))
         Write-Dry ("connect System.Net.Sockets.TcpClient to 127.0.0.1:{0}" -f $SerialPort)
-        Write-Dry ("wait up to {0}s for '^#' in the serial console" -f $TimeoutSec)
+        Write-Dry ("wait up to {0}s for 'Startup complete' in the serial console" -f $TimeoutSec)
+        Write-Dry 'send newline and wait 1000 ms for the root shell prompt'
     } else {
         if (-not $qemuExe) { Stop-WithError 4 'qemu-system-x86_64.exe not found in PATH' }
 
@@ -370,13 +424,19 @@ try {
         $stream = $client.GetStream()
         $stream.ReadTimeout = 1000
 
-        Write-Info ("waiting for the QNX '#' root prompt (timeout {0}s)" -f $TimeoutSec)
+        Write-Info ("waiting for 'Startup complete' (timeout {0}s)" -f $TimeoutSec)
         $serialText = New-Object System.Text.StringBuilder
-        if (-not (Wait-SerialPrompt -Stream $stream -TimeoutSec $TimeoutSec -Log $serialText)) {
+        if (-not (Wait-SerialStartup -Stream $stream -TimeoutSec $TimeoutSec -Log $serialText)) {
             Show-Diagnostics
-            Stop-WithError 7 ("no QNX '#' prompt after {0}s - re-run with -TimeoutSec 300 (serial log: {1})" -f $TimeoutSec, $SerialLog)
+            Stop-WithError 7 ("no 'Startup complete' in the serial console after {0}s - re-run with -TimeoutSec 300 (serial log: {1})" -f $TimeoutSec, $SerialLog)
         }
-        Write-Info 'QNX prompt seen'
+        Write-Info 'Startup complete seen'
+
+        # Boot is finished and the shell owns the serial line; a bare newline
+        # flushes its prompt so the first command is read cleanly.
+        Send-SerialLine -Stream $stream -Text ''
+        Wait-SerialQuiet -Stream $stream -Log $serialText -Milliseconds 1000
+        Write-Info 'root shell prompt ready'
     }
 
     # --- 6. sshd in the guest ---------------------------------------------
@@ -387,18 +447,23 @@ try {
         '/system/bin/sshd -f /data/home/root/sshd_config'
     )
     if ($DryRun) {
-        Write-Dry 'guest> (newline)   # flush the pending # prompt first'
-        foreach ($command in $guestCommands) { Write-Dry "guest> $command" }
+        foreach ($command in $guestCommands) {
+            Write-Dry "guest> $command"
+            if ($command -like '*ssh-keygen*') {
+                Write-Dry 'pause ~1500 ms for host key generation (draining the serial log)'
+            }
+        }
     } else {
-        # The '#' prompt line is still pending in the guest's line discipline;
-        # send a bare newline so the shell is back at a fresh prompt and the
-        # first sshd command is not swallowed as part of the boot output.
-        Send-SerialLine -Stream $stream -Text ''
-        Start-Sleep -Milliseconds 300
         foreach ($command in $guestCommands) {
             Write-Info "guest> $command"
             Send-SerialLine -Stream $stream -Text $command
-            Start-Sleep -Milliseconds 300
+            if ($command -like '*ssh-keygen*') {
+                # ssh-keygen -A is slow under TCG; sshd must not start before the
+                # host keys exist or it exits and port 22 never opens.
+                Wait-SerialQuiet -Stream $stream -Log $serialText -Milliseconds 1500
+            } else {
+                Wait-SerialQuiet -Stream $stream -Log $serialText -Milliseconds 300
+            }
         }
     }
 
@@ -424,7 +489,8 @@ try {
         for ($attempt = 0; $attempt -lt 15; $attempt++) {
             & $sshExe.Source @sshArgs 'root@localhost' 'true' 2>$null | Out-Null
             if ($LASTEXITCODE -eq 0) { $sshUp = $true; break }
-            Start-Sleep -Seconds 2
+            # Keep the console drained while sshd starts, so its errors are logged.
+            Wait-SerialQuiet -Stream $stream -Log $serialText -Milliseconds 2000
         }
         if (-not $sshUp) {
             Show-Diagnostics
