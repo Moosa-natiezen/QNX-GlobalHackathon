@@ -57,6 +57,7 @@ if (-not $VmDir) {
     $VmDir = if ($env:QNX_VM_DIR) { $env:QNX_VM_DIR } else { Join-Path $RepoRoot 'images\qnx800-vm' }
 }
 $ImageOut = if ($env:QNX_IMAGE_OUT) { $env:QNX_IMAGE_OUT } else { Join-Path $RepoRoot 'images\qnx800-x86_64.vmdk' }
+$ImageDir = Split-Path -Parent $ImageOut
 if (-not $SshIdent -and $env:QNX_SSH_PUBKEY) { $SshIdent = $env:QNX_SSH_PUBKEY }
 
 function Write-Note { param([string]$Message) Write-Host ("  {0}" -f $Message) }
@@ -114,6 +115,60 @@ function ConvertTo-MkqnximagePath {
     param([string]$Path)
     if ([string]::IsNullOrEmpty($Path)) { return $Path }
     return ($Path -replace '\\', '/')
+}
+
+# mkqnximage --type=qemu writes a *descriptor* VMDK, not a self-contained disk:
+#   output\disk-qemu.vmdk  ->  "RW 12345678 FLAT \"disk-qemu\" 0"
+#   output\disk-qemu       ->  the actual sectors
+# Only the descriptor is named disk-qemu.vmdk, so publishing it alone leaves QEMU
+# looking for a relative extent that never arrived:
+#   Could not open '...\images\disk-qemu': The system cannot find the file specified.
+# The extents therefore travel with the descriptor, keeping the names the
+# descriptor references.
+function Get-VmdkExtentNames {
+    param([string]$DescriptorPath)
+    if (-not $DescriptorPath -or $DescriptorPath -notlike '*.vmdk') { return @() }
+    if (-not (Test-Path -LiteralPath $DescriptorPath -PathType Leaf)) { return @() }
+    $names = @()
+    foreach ($line in [System.IO.File]::ReadAllLines($DescriptorPath)) {
+        foreach ($match in [regex]::Matches($line, '"([^"]+)"')) {
+            $names += $match.Groups[1].Value
+        }
+    }
+    return $names
+}
+
+# Companion files of a published disk image: every flat extent next to the
+# descriptor, named either inside it or matching its prefix (disk-qemu,
+# disk-qemu-s001, ...). The descriptor itself is never a companion.
+function Get-DiskImageCompanions {
+    param([string]$DescriptorPath)
+    $companions = New-Object System.Collections.Generic.List[string]
+    if (-not $DescriptorPath -or $DescriptorPath -notlike '*.vmdk') { return @() }
+    $sourceDir = Split-Path -Parent $DescriptorPath
+    $base = [System.IO.Path]::GetFileNameWithoutExtension($DescriptorPath)
+    $descriptorName = Split-Path -Leaf $DescriptorPath
+
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($name in @(Get-VmdkExtentNames -DescriptorPath $DescriptorPath)) { $candidates.Add($name) }
+    foreach ($file in @(Get-ChildItem -LiteralPath $sourceDir -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like ($base + '*') })) {
+        $candidates.Add($file.Name)
+    }
+
+    $seen = @{}
+    foreach ($name in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($name)) { continue }
+        # The descriptor itself is already published under the image name;
+        # split extents (disk-qemu-s001.vmdk) still have to travel with it.
+        if ($name -eq $descriptorName) { continue }
+        if ($name -match '[\\/]') { continue }   # absolute or foreign path, not ours to copy
+        $key = $name.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        if (Test-Path -LiteralPath (Join-Path $sourceDir $name) -PathType Leaf) { $companions.Add($name) }
+    }
+    return $companions
 }
 
 function Get-UserProfilePath {
@@ -273,6 +328,18 @@ mkqnximage needs an empty target directory. Choose one of:
     if (-not $DryRun) { Remove-Item -LiteralPath $VmDir -Recurse -Force }
 }
 
+# A stale extent in images\ would be silently paired with the next descriptor,
+# so -Clean drops the published extents as well (the VMDK descriptor is
+# republished below; images\ is gitignored either way).
+if ($Clean -and (Test-Path -LiteralPath $ImageDir -PathType Container)) {
+    $stale = @(Get-ChildItem -LiteralPath $ImageDir -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like 'disk-qemu*' -and $_.Name -ne (Split-Path -Leaf $ImageOut) })
+    foreach ($item in $stale) {
+        Write-Note ("removing stale published extent: {0}" -f $item.Name)
+        if (-not $DryRun) { Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 if (-not $DryRun -and -not (Test-Path -LiteralPath $VmDir -PathType Container)) {
     New-Item -ItemType Directory -Path $VmDir -Force | Out-Null
 }
@@ -313,6 +380,7 @@ if ($DryRun) {
     Write-Dry "cd `"$VmDir`""
     Write-Dry ("{0} {1}" -f $Mkqnximage, ($mkqnxArgs -join ' '))
     Write-Dry ("copy {0} -> {1}" -f (Join-Path $VmDir 'output\disk-qemu.vmdk'), $ImageOut)
+    Write-Dry ("copy its flat extent(s) (output\disk-qemu*, e.g. output\disk-qemu) -> {0}" -f $ImageDir)
     exit 0
 }
 
@@ -353,13 +421,25 @@ if (-not $disk) {
     exit 7
 }
 
-$imageDir = Split-Path -Parent $ImageOut
-if (-not (Test-Path -LiteralPath $imageDir -PathType Container)) {
-    New-Item -ItemType Directory -Path $imageDir -Force | Out-Null
+if (-not (Test-Path -LiteralPath $ImageDir -PathType Container)) {
+    New-Item -ItemType Directory -Path $ImageDir -Force | Out-Null
 }
 Copy-Item -LiteralPath $disk -Destination $ImageOut -Force
 $sizeMb = '{0:N1} MB' -f ((Get-Item -LiteralPath $ImageOut).Length / 1MB)
 Write-Note "[ OK ] $disk copied -> $ImageOut ($sizeMb)"
+
+$companions = @(Get-DiskImageCompanions -DescriptorPath $disk)
+foreach ($name in $companions) {
+    $from = Join-Path (Split-Path -Parent $disk) $name
+    $to = Join-Path $ImageDir $name
+    Copy-Item -LiteralPath $from -Destination $to -Force
+    Write-Note ("[ OK ] extent {0} copied -> {1} ({2:N1} MB)" -f $name, $to, ((Get-Item -LiteralPath $to).Length / 1MB))
+}
+if ($companions.Count -eq 0) {
+    Write-Note '[ OK ] no companion VMDK extent file (self-contained image)'
+} else {
+    Write-Note ("[ OK ] QEMU resolves these extents next to the descriptor: {0}" -f ($companions -join ', '))
+}
 
 # --- 7. Next steps ---------------------------------------------------------
 Write-Host @"

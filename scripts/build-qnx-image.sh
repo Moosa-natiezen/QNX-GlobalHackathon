@@ -158,6 +158,17 @@ EOF
     [ "$DRY_RUN" -eq 1 ] || rm -rf "$QNX_VM_DIR"
 fi
 
+# A stale extent in images/ would be silently paired with the next descriptor,
+# so --clean drops the published extents as well (images/ is gitignored).
+IMAGE_DIR="$(dirname "$QNX_IMAGE_OUT")"
+if [ "$DO_CLEAN" -eq 1 ]; then
+    for _stale in "$IMAGE_DIR"/disk-qemu*; do
+        [ -e "$_stale" ] || continue
+        note "removing stale published extent: $(basename "$_stale")"
+        [ "$DRY_RUN" -eq 1 ] || rm -f "$_stale"
+    done
+fi
+
 [ "$DRY_RUN" -eq 1 ] || mkdir -p "$QNX_VM_DIR"
 
 # --- 4. Local snippets: ship the sshd-auth helper ---------------------------
@@ -193,6 +204,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     printf '  %q' "$MKQNXIMAGE"
     printf ' %q' "${mkqnx_args[@]}"
     printf '\n  cp %q -> %q\n' "$QNX_VM_DIR/output/disk-qemu.vmdk" "$QNX_IMAGE_OUT"
+    printf '  cp %q/disk-qemu* flat extent(s) (e.g. disk-qemu) -> %q\n' "$QNX_VM_DIR/output" "$IMAGE_DIR"
     exit 0
 fi
 
@@ -231,6 +243,58 @@ else
     _published="symlinked"
 fi
 note "[ OK ] $_disk $_published -> $QNX_IMAGE_OUT ($(du -h "$QNX_IMAGE_OUT" 2>/dev/null | cut -f1))"
+
+# mkqnximage --type=qemu writes a *descriptor* VMDK, not a self-contained disk:
+#   output/disk-qemu.vmdk  ->  "RW 12345678 FLAT \"disk-qemu\" 0"
+#   output/disk-qemu       ->  the actual sectors
+# Only the descriptor is named disk-qemu.vmdk, so publishing it alone leaves QEMU
+# looking for a relative extent that never arrived:
+#   Could not open '.../images/disk-qemu': No such file or directory
+# The extents therefore travel with the descriptor, keeping the names the
+# descriptor references.
+_publish_extents() {
+    _descriptor="$1"
+    _destdir="$2"
+    case "$_descriptor" in
+        *.vmdk) ;;
+        *) return 0 ;;          # a raw image has no extents
+    esac
+    _srcdir=$(dirname "$_descriptor")
+    _base=$(basename "$_descriptor" .vmdk)
+    _descriptor_name=$(basename "$_descriptor")
+    _seen=""
+    _copy_extent() {
+        _name="$1"
+        [ -n "$_name" ] || return 0
+        # the descriptor itself is already published under the image name;
+        # split extents (disk-qemu-s001.vmdk) still travel with it
+        [ "$_name" = "$_descriptor_name" ] && return 0
+        case "$_name" in
+            */*|*\\*) return 0 ;;   # a path, not ours to copy
+        esac
+        case " $_seen " in *" $_name "*) return 0 ;; esac
+        [ -f "$_srcdir/$_name" ] || return 0
+        _seen="$_seen $_name"
+        cp -f "$_srcdir/$_name" "$_destdir/$_name" \
+            || die 7 "could not publish VMDK extent $_name to $_destdir"
+        note "[ OK ] extent $_name copied -> $_destdir/$_name ($(du -h "$_destdir/$_name" 2>/dev/null | cut -f1))"
+    }
+    # 1. extents the descriptor names:  RW <sectors> FLAT "disk-qemu" 0
+    _names=$(sed -n 's/.*"\([^"]*\)".*/\1/p' "$_descriptor" 2>/dev/null)
+    _oldifs=$IFS
+    IFS='
+'
+    for _name in $_names; do _copy_extent "$_name"; done
+    IFS=$_oldifs
+    # 2. flat/split extents it leaves unnamed (disk-qemu, disk-qemu-s001, ...)
+    for _path in "$_srcdir/$_base"*; do
+        [ -f "$_path" ] || continue
+        _copy_extent "$(basename "$_path")"
+    done
+    return 0
+}
+
+_publish_extents "$_disk" "$IMAGE_DIR" || exit 7
 
 # --- 7. Next steps ---------------------------------------------------------
 cat <<EOF
