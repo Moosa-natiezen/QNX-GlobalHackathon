@@ -20,6 +20,12 @@ source scripts/verify-env.sh                 # QNX_HOST / QNX_TARGET / mkqnximag
   guest's `/data`).
 - It injects `$HOME/.ssh/id_ed25519.pub` (falling back to `id_rsa.pub`, generating an
   ed25519 key if neither exists), so root login from this host works without a password.
+- It writes `local/snippets/system_files.custom` (`bin/sshd-auth=usr/libexec/sshd-auth`)
+  and `local/snippets/ifs_env.custom` (`procmgr_symlink /system/bin/sshd-auth
+  /usr/libexec/sshd-auth`) whenever `$QNX_TARGET/x86_64/usr/libexec/sshd-auth` exists, so
+  the OpenSSH privilege-separation helper is present in the image and reachable at the
+  path `sshd` expects. On layouts that do not ship it (8.0.2+), the snippets are skipped
+  and the build still works.
 - Override the key with `QNX_SSH_PUBKEY` / `--ssh-ident`, the build dir with `QNX_VM_DIR` /
   `--vm-dir`, and the published path with `QNX_IMAGE_OUT`.
 
@@ -44,13 +50,18 @@ Wait for the `procnto-smp` shell prompt before running anything; a boot log with
 shell is not a run.
 
 Then start SSH **without PAM** — the stock QNX 8.0 `sshd` aborts at startup when PAM is
-enabled:
+enabled. `sshd` lives at `/system/bin/sshd` (not `/usr/sbin/sshd`), and a patched config
+beats command-line overrides because it also survives `sshd -f` restarts:
 
-```bash
-# inside the QNX guest
-/usr/sbin/sshd -o UsePAM=no
-ssh-keygen -A        # only if sshd reports missing host keys
+```sh
+# inside the QNX guest, at the '#' console prompt
+sed 's/UsePAM yes/UsePAM no/' /system/etc/ssh/sshd_config > /data/home/root/sshd_config
+/system/bin/sshd -f /data/home/root/sshd_config
 ```
+
+If `sshd` complains about missing host keys, generate them first with `ssh-keygen -A`
+(`/system/bin/ssh-keygen`). If it dies on `sshd-auth`, the snippets in step 1 did not get
+picked up: check `ls -l /system/bin/sshd-auth /usr/libexec/sshd-auth` in the guest.
 
 ```bash
 # from the host

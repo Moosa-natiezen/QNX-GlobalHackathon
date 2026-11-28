@@ -160,7 +160,32 @@ fi
 
 [ "$DRY_RUN" -eq 1 ] || mkdir -p "$QNX_VM_DIR"
 
-# --- 4. Build --------------------------------------------------------------
+# --- 4. Local snippets: ship the sshd-auth helper ---------------------------
+# QNX 8.0 OpenSSH keeps the privilege-separation helper at
+# usr/libexec/sshd-auth, while the generated IFS only carries /system/bin/sshd.
+# Without it sshd dies with "sshd-auth: No such file or directory". Map the
+# helper into the image and recreate the /usr/libexec path at boot. Written only
+# when the SDP actually ships it, so both the 8.0.0 and 8.0.2+ layouts build.
+SSHD_AUTH_PATH="$QNX_TARGET/x86_64/usr/libexec/sshd-auth"
+SNIPPET_DIR="$QNX_VM_DIR/local/snippets"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    note "[DRY ] mkdir -p $SNIPPET_DIR"
+    note "[DRY ] if $SSHD_AUTH_PATH exists:"
+    note "[DRY ]   local/snippets/system_files.custom: bin/sshd-auth=usr/libexec/sshd-auth"
+    note "[DRY ]   local/snippets/ifs_env.custom:      procmgr_symlink /system/bin/sshd-auth /usr/libexec/sshd-auth"
+else
+    mkdir -p "$SNIPPET_DIR"
+    if [ -f "$SSHD_AUTH_PATH" ]; then
+        printf 'bin/sshd-auth=usr/libexec/sshd-auth\n' > "$SNIPPET_DIR/system_files.custom"
+        printf 'procmgr_symlink /system/bin/sshd-auth /usr/libexec/sshd-auth\n' > "$SNIPPET_DIR/ifs_env.custom"
+        note "[ OK ] sshd-auth snippets written to $SNIPPET_DIR"
+    else
+        note "[SKIP] $SSHD_AUTH_PATH not shipped by this SDP — no sshd-auth snippets needed"
+    fi
+fi
+
+# --- 5. Build --------------------------------------------------------------
 mkqnx_args=(--type=qemu --arch=x86_64 --ssh-ident="$QNX_SSH_PUBKEY" --build)
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -180,7 +205,7 @@ if ! ( cd "$QNX_VM_DIR" && "$MKQNXIMAGE" "${mkqnx_args[@]}" ); then
     exit 6
 fi
 
-# --- 5. Publish the disk image where run-qemu.sh looks for it --------------
+# --- 6. Publish the disk image where run-qemu.sh looks for it --------------
 _disk=""
 for _cand in \
     "$QNX_VM_DIR/output/disk-qemu.vmdk" \
@@ -207,7 +232,7 @@ else
 fi
 note "[ OK ] $_disk $_published -> $QNX_IMAGE_OUT ($(du -h "$QNX_IMAGE_OUT" 2>/dev/null | cut -f1))"
 
-# --- 6. Next steps ---------------------------------------------------------
+# --- 7. Next steps ---------------------------------------------------------
 cat <<EOF
 
 == image ready ==
@@ -217,11 +242,14 @@ cat <<EOF
 1) Boot it (run-qemu.sh auto-detects images/qnx800-x86_64.vmdk):
      ./scripts/run-qemu.sh
 
-2) In the QNX console, start sshd WITHOUT PAM. The stock QNX 8.0 sshd aborts
-   on startup when PAM is enabled, so pass UsePAM explicitly:
-     /usr/sbin/sshd -o UsePAM=no
-   If it complains about missing host keys, create them first:
-     ssh-keygen -A
+2) In the QNX console (# prompt), start sshd WITHOUT PAM. The stock QNX 8.0
+   sshd aborts on startup when PAM is enabled, so derive a patched config:
+
+     sed 's/UsePAM yes/UsePAM no/' /system/etc/ssh/sshd_config > /data/home/root/sshd_config
+     /system/bin/sshd -f /data/home/root/sshd_config
+
+   sshd lives at /system/bin/sshd, not /usr/sbin/sshd. If it reports missing
+   host keys, generate them first with ssh-keygen -A (/system/bin/ssh-keygen).
 
 3) From this host:
      ssh -p 2222 root@localhost
