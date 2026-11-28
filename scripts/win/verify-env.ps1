@@ -4,15 +4,20 @@
     Validate the QNX SDP 8.0 cross-build environment on native Windows.
 
 .DESCRIPTION
-    Finds a Windows QNX SDP 8.0 installation (qnxsdp-env.bat), imports the
-    variables it sets into the current PowerShell session, adds a QEMU install
-    to PATH when qemu-system-x86_64.exe is not already there, and checks
+    Finds a Windows QNX SDP 8.0 installation (qnxsdp-env.bat), derives the
+    environment its batch file would export directly in PowerShell, adds a QEMU
+    install to PATH when qemu-system-x86_64.exe is not already there, and checks
     QNX_HOST, QNX_TARGET, `qcc.exe -V`, mkqnximage, make and
     qemu-system-x86_64.exe.
 
-    When QNX_HOST and QNX_TARGET already point at existing directories the
-    import is skipped, so running this script again (as smoke-test.ps1 does in
-    its second step) never re-executes the batch file in a fresh cmd.exe.
+    Nothing is run through cmd.exe: Windows PowerShell 5.1 strips the inner
+    quotes of `cmd.exe /d /s /c "call "<bat>" ... set"`, which silently leaves
+    the .bat unexecuted, so the variables are computed from the install root
+    instead. license-env.bat, when present, is parsed - never executed.
+
+    When QNX_HOST and QNX_TARGET already point at existing directories the setup
+    is skipped, so running this script again (as smoke-test.ps1 does in its
+    second step) changes nothing.
 
     Dot-source it (note the leading dot) to keep the environment in your shell
     for later commands:
@@ -26,8 +31,8 @@
     Fail when qemu-system-x86_64.exe is missing.
 
 .PARAMETER DryRun
-    Report what would be imported and checked without running the SDK script or
-    any other tool.
+    Report what would be set and checked without changing the environment or
+    running any tool.
 
 .EXAMPLE
     . .\scripts\win\verify-env.ps1 -Strict
@@ -114,53 +119,92 @@ function Find-QnxSdk {
     return $null
 }
 
-# Import the environment a .bat sets into this PowerShell session.
-# `call "<bat>" >nul & set` runs the SDK script in one cmd.exe process and prints
-# that process's environment; every KEY=VALUE is then applied to the .NET process
-# block, which is what $env: and child processes read.
-function Import-QnxEnvironment {
-    param([Parameter(Mandatory = $true)][string]$BatPath)
+# Configure the QNX SDP 8.0 environment directly in PowerShell.
+#
+# The stock qnxsdp-env.bat exports a pure function of the install root, so it is
+# reproduced here instead of being handed to cmd.exe. That avoids the Windows
+# PowerShell 5.1 bug where the inner quotes of
+#     cmd.exe /d /s /c "call "<bat>" >nul 2>&1 & set"
+# are stripped before cmd.exe sees them, so the .bat is never executed and every
+# variable stays unset. No subprocess is started from here at all.
+function Set-QnxEnvironment {
+    param([Parameter(Mandatory = $true)][string]$SdkRoot)
 
-    $comspec = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+    $qnxBase = ($SdkRoot -replace '\\', '/').TrimEnd('/')
+    $hostDir = "$qnxBase/host/win64/x86_64"
 
-    # The argument string is assigned raw, not passed through PowerShell's
-    # native-command quoting, so the nested quotes reach cmd.exe unchanged
-    # (/s makes cmd strip only the outer pair).
-    #
-    # '&' rather than '&&': the stock QNX 8.0 qnxsdp-env.bat switches echo back
-    # on mid-script and finishes with `if exist %LICENSE_SCRIPT% %LICENSE_SCRIPT%`,
-    # which can leave a non-zero ERRORLEVEL on Windows PowerShell 5.1 even though
-    # every variable was set. With '&' the `set` dump always runs, so the import
-    # is judged by the variables it produces, not by the batch file's exit status.
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName               = $comspec
-    $psi.Arguments              = '/d /s /c "call ""{0}"" >nul 2>&1 & set"' -f $BatPath
-    $psi.UseShellExecute        = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError  = $false
-    $psi.CreateNoWindow         = $true
-
-    $process = [System.Diagnostics.Process]::Start($psi)
-    $text    = $process.StandardOutput.ReadToEnd()
-    $process.WaitForExit()
-
-    $applied = 0
-    foreach ($line in ($text -split "`r?`n")) {
-        # Only real environment entries survive this filter: cmd.exe also emits
-        # its per-drive cwd variables (they start with '=') and, because the
-        # SDK script re-enables echo, its own command lines.
-        if ($line -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
-            [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
-            $applied++
+    # SDP 8.0 installs name the target directory after the version
+    # (target\qnx800). Keep the unversioned layout when it is the real one, but
+    # never point QNX_TARGET at a directory that does not exist.
+    $target = "$qnxBase/target/qnx"
+    if (-not (Test-Path -LiteralPath $target -PathType Container)) {
+        $versioned = Get-ChildItem -LiteralPath "$qnxBase/target" -Directory -ErrorAction SilentlyContinue |
+                     Where-Object { $_.Name -like 'qnx*' } |
+                     Sort-Object Name |
+                     Select-Object -First 1
+        if ($versioned) {
+            $target = ($versioned.FullName -replace '\\', '/')
+            Write-Info "QNX target directory is $target (there is no $qnxBase/target/qnx)"
         }
     }
-    if ($applied -eq 0) { return $false }
 
-    # $env:PATH is a cached view of the process block; refresh it.
-    $env:PATH = [Environment]::GetEnvironmentVariable('PATH', 'Process')
+    $configuration = if ($env:USERPROFILE) { "$env:USERPROFILE\.qnx" } else { '' }
 
-    # The import worked when the two variables the rest of the toolchain hangs
-    # off are now populated, whatever the batch file's exit status was.
+    $settings = [ordered]@{
+        QNX_BASE                    = $qnxBase
+        QNX_TARGET                  = $target
+        QNX_HOST                    = $hostDir
+        QNX_CONFIGURATION_EXCLUSIVE = $configuration
+        QNX_CONFIGURATION           = $configuration
+        MAKEFLAGS                   = "-I$target/usr/include"
+        PYTHONDONTWRITEBYTECODE     = '1'
+        TMPDIR                      = $env:TEMP
+    }
+
+    foreach ($name in $settings.Keys) {
+        $value = [string]$settings[$name]
+        if ([string]::IsNullOrWhiteSpace($value)) {
+            Write-Warn "$name not set - this machine has no value for it"
+            continue
+        }
+        [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+        Set-Item -LiteralPath "env:$name" -Value $value
+        Write-Info "$name=$value"
+    }
+
+    # --- host tools on PATH -------------------------------------------------
+    $pathDirs = @("$hostDir/usr/bin", "$qnxBase/host/common/bin")
+    $missing  = @($pathDirs | Where-Object { ($env:PATH -split ';') -notcontains $_ })
+    if ($missing.Count -gt 0) {
+        $entry    = $missing -join ';'
+        $env:PATH = "$entry;$env:PATH"
+        [Environment]::SetEnvironmentVariable('PATH', $env:PATH, 'Process')
+        Write-Info "PATH prepended with $entry"
+    } else {
+        Write-Info 'PATH already contains the QNX host tools'
+    }
+
+    # --- license-env.bat: parsed, never executed ----------------------------
+    $licenseEnv = Join-Path $SdkRoot 'license-env.bat'
+    if (Test-Path -LiteralPath $licenseEnv -PathType Leaf) {
+        $count = 0
+        foreach ($line in (Get-Content -LiteralPath $licenseEnv -ErrorAction SilentlyContinue)) {
+            if ($line -notmatch '^\s*@?set\s+"?([A-Za-z_][A-Za-z0-9_]*)=(.*?)"?\s*$') { continue }
+            $name  = $Matches[1]
+            $value = $Matches[2]
+            if ($value -match '%') {
+                Write-Warn "skipping $name from license-env.bat - its value still contains %VAR% references"
+                continue
+            }
+            [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+            Set-Item -LiteralPath "env:$name" -Value $value
+            # Name only: these values can be license keys or key paths.
+            Write-Info "license-env.bat: $name"
+            $count++
+        }
+        Write-Info "applied $count variable(s) from $licenseEnv"
+    }
+
     return [bool]($env:QNX_HOST -and $env:QNX_TARGET)
 }
 
@@ -228,17 +272,15 @@ function Invoke-EnvCheck {
 
     Write-Host '== QNX SDP 8.0 environment check (Windows) =='
 
-    $root = Find-QnxSdk
-    if (-not $root) {
+    $sdkRoot = Find-QnxSdk
+    if (-not $sdkRoot) {
         Write-Fail 'QNX SDP 8.0 not found (searched $env:QNX_SDP_ROOT, $env:USERPROFILE\qnx800, C:\qnx800, D:\qnx800).'
         Write-InstallHelp
         return 1
     }
-    Write-Ok "SDK root found: $root"
+    Write-Ok "SDK root found: $sdkRoot"
 
-    $bat = Join-Path $root 'qnxsdp-env.bat'
-
-    # Re-importing is pointless when the environment is already live (an earlier
+    # Re-exporting is pointless when the environment is already live (an earlier
     # dot-source of this script, a shell profile, or build-qnx-image.ps1 did it).
     $envActive = [bool](
         $env:QNX_HOST -and (Test-Path -LiteralPath $env:QNX_HOST -PathType Container) -and
@@ -247,23 +289,27 @@ function Invoke-EnvCheck {
 
     if ($DryRun) {
         if ($envActive) {
-            Write-Ok 'QNX environment already active (qnxsdp-env.bat is not re-imported)'
+            Write-Ok 'QNX environment already active (nothing is re-exported)'
         } else {
-            Write-Dry ('cmd.exe /d /s /c "call ""{0}"" >nul 2>&1 & set"   # import into this session' -f $bat)
-            Write-Dry 'map every KEY=VALUE to the process environment (QNX_HOST, QNX_TARGET, PATH, ...)'
+            $qnxBase = ($sdkRoot -replace '\\', '/').TrimEnd('/')
+            Write-Dry "QNX_BASE=$qnxBase"
+            Write-Dry "QNX_TARGET=$qnxBase/target/qnx   QNX_HOST=$qnxBase/host/win64/x86_64"
+            Write-Dry 'QNX_CONFIGURATION and QNX_CONFIGURATION_EXCLUSIVE=%USERPROFILE%\.qnx   MAKEFLAGS=-I<target>/usr/include   PYTHONDONTWRITEBYTECODE=1   TMPDIR=%TEMP%'
+            Write-Dry "prepend $qnxBase/host/win64/x86_64/usr/bin and $qnxBase/host/common/bin to PATH"
+            Write-Dry 'parse the `set KEY=VALUE` lines of license-env.bat in PowerShell (never executed)'
         }
         Write-Dry 'add C:\Program Files\qemu to PATH when qemu-system-x86_64.exe is missing'
         Write-Dry 'check QNX_HOST, QNX_TARGET, qcc.exe -V, ntox86_64-gcc.exe, mkqnximage, make, qemu-system-x86_64.exe'
-        Write-Ok 'dry run complete - nothing was imported or executed'
+        Write-Ok 'dry run complete - nothing was set, imported or executed'
         return 0
     }
 
     if ($envActive) {
         Write-Ok 'QNX environment already active'
     } else {
-        Write-Info "importing $bat"
-        if (-not (Import-QnxEnvironment -BatPath $bat)) {
-            Write-Fail "importing $bat failed - it did not set QNX_HOST and QNX_TARGET (run it in cmd.exe to see the error)"
+        Write-Info "configuring the QNX environment from $sdkRoot (no cmd.exe, no batch file executed)"
+        if (-not (Set-QnxEnvironment -SdkRoot $sdkRoot)) {
+            Write-Fail "could not derive QNX_HOST and QNX_TARGET from $sdkRoot - is this a QNX SDP 8.0 install?"
             return 2
         }
     }
@@ -375,7 +421,7 @@ function Invoke-EnvCheck {
     }
 
     # Remember the root so later shells do not need to repeat the search.
-    if (-not $env:QNX_SDP_ROOT) { $env:QNX_SDP_ROOT = $root }
+    if (-not $env:QNX_SDP_ROOT) { $env:QNX_SDP_ROOT = $sdkRoot }
     return $rc
 }
 
