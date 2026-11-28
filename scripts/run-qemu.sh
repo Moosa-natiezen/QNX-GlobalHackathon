@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+# scripts/run-qemu.sh — boot the QNX Neutrino 8.0 target image under QEMU.
+#
+# User-mode networking is pre-configured so the guest is reachable without any
+# host network setup:
+#   ssh  -p 2222 root@localhost      (guest :22)
+#   scp  -P 2222 build/hello_qnx root@localhost:/tmp/
+#   http://localhost:8000/           (guest app port)
+#
+# Configuration (environment or flags):
+#   QNX_IMAGE_PATH  QNX 8.0 target image (.img/.vmdk/.qcow2/.ifs) [auto-detected]
+#   QNX_RAM         2048M
+#   QNX_CPUS        2
+#   HEADLESS        1  (0 = open a graphical window)
+#   QNX_SSH_PORT    2222
+#   QNX_APP_PORT    8000
+#   QNX_EXTRA_ARGS  extra arguments appended verbatim to the qemu command
+#
+#   -i|--image PATH   --ram SIZE   --cpus N   --ssh-port P   --app-port P
+#   --gui | --headless | -n|--dry-run | -h|--help
+#
+# Exit codes: 0 ok | 2 bad usage | 3 target image missing | 4 QEMU missing
+#             5 unsupported image format
+# ---------------------------------------------------------------------------
+set -o pipefail
+
+QNX_IMAGE_PATH="${QNX_IMAGE_PATH:-}"
+QNX_RAM="${QNX_RAM:-2048M}"
+QNX_CPUS="${QNX_CPUS:-2}"
+HEADLESS="${HEADLESS:-1}"
+QNX_SSH_PORT="${QNX_SSH_PORT:-2222}"
+QNX_APP_PORT="${QNX_APP_PORT:-8000}"
+QNX_EXTRA_ARGS="${QNX_EXTRA_ARGS:-}"
+DRY_RUN=0
+
+die() { local code="$1"; shift; printf 'error: %s\n' "$*" >&2; exit "$code"; }
+
+usage() { sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -i|--image)     [ $# -ge 2 ] || die 2 "--image needs a path"; QNX_IMAGE_PATH="$2"; shift 2 ;;
+        --ram)          [ $# -ge 2 ] || die 2 "--ram needs a size"; QNX_RAM="$2"; shift 2 ;;
+        --cpus)         [ $# -ge 2 ] || die 2 "--cpus needs a count"; QNX_CPUS="$2"; shift 2 ;;
+        --ssh-port)     [ $# -ge 2 ] || die 2 "--ssh-port needs a port"; QNX_SSH_PORT="$2"; shift 2 ;;
+        --app-port)     [ $# -ge 2 ] || die 2 "--app-port needs a port"; QNX_APP_PORT="$2"; shift 2 ;;
+        --gui|--headful) HEADLESS=0; shift ;;
+        --headless)     HEADLESS=1; shift ;;
+        -n|--dry-run)   DRY_RUN=1; shift ;;
+        -h|--help)      usage; exit 0 ;;
+        *)              usage >&2; die 2 "unknown argument: $1" ;;
+    esac
+done
+
+# --- locate the target image ----------------------------------------------
+find_image() {
+    [ -n "$QNX_IMAGE_PATH" ] && [ -f "$QNX_IMAGE_PATH" ] && { printf '%s\n' "$QNX_IMAGE_PATH"; return 0; }
+    local root pat f
+    for root in "${QNX_SDP_ROOT:-}" "$HOME/qnx800" /opt/qnx800 /usr/local/qnx800; do
+        [ -n "$root" ] && [ -d "$root" ] || continue
+        for pat in "$root/images" "$root"; do
+            [ -d "$pat" ] || continue
+            for f in "$pat"/*.img "$pat"/*.vmdk "$pat"/*.qcow2 "$pat"/*.ifs; do
+                [ -f "$f" ] && { printf '%s\n' "$f"; return 0; }
+            done
+        done
+    done
+    return 1
+}
+
+MISSING_IMAGE=0
+if [ -z "$QNX_IMAGE_PATH" ] && ! QNX_IMAGE_PATH="$(find_image)"; then
+    MISSING_IMAGE=1
+fi
+
+# --- locate QEMU -----------------------------------------------------------
+QEMU="$(command -v qemu-system-x86_64 2>/dev/null)"
+if [ -z "$QEMU" ]; then
+    if [ "$DRY_RUN" -eq 0 ]; then
+        cat >&2 <<'EOF'
+error: qemu-system-x86_64 not found in PATH.
+
+  Debian/Ubuntu:  sudo apt install qemu-system-x86
+  Fedora:         sudo dnf install qemu-system-x86
+  macOS:          brew install qemu
+
+Then re-run: ./scripts/run-qemu.sh --image "$QNX_IMAGE_PATH"
+EOF
+        exit 4
+    fi
+    QEMU="qemu-system-x86_64"
+fi
+
+# --- validate the image ----------------------------------------------------
+if [ "$MISSING_IMAGE" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 0 ]; then
+        cat >&2 <<'EOF'
+error: no QNX 8.0 target image found.
+
+Set QNX_IMAGE_PATH to the QNX 8.0 Quick Start Target Image, for example:
+
+  export QNX_IMAGE_PATH="$HOME/qnx800/images/qnx800-x86_64.img"
+  ./scripts/run-qemu.sh
+
+The image is distributed by QNX separately from the SDP (QNX Everywhere /
+developer portal, "QNX 8.0 Quick Start Target Image"), or can be built from
+the SDK's boot filesystem description ($QNX_SDP_ROOT/boot/fs/*.build) with
+mkifs. Disk images are intentionally never committed to this repository.
+EOF
+        exit 3
+    fi
+    QNX_IMAGE_PATH="/path/to/qnx800-qemu.img"
+fi
+
+# --- build the command -----------------------------------------------------
+args=(
+    -name "qnx800"
+    -m "$QNX_RAM"
+    -smp "$QNX_CPUS"
+    -netdev "user,id=net0,hostfwd=tcp::${QNX_SSH_PORT}-:22,hostfwd=tcp::${QNX_APP_PORT}-:8000"
+    -device "virtio-net-pci,netdev=net0"
+)
+
+if [ "$MISSING_IMAGE" -eq 0 ]; then
+    case "$QNX_IMAGE_PATH" in
+        *.vmdk)
+            args+=(-drive "file=${QNX_IMAGE_PATH},format=vmdk,if=ide,index=0")
+            ;;
+        *.qcow2)
+            args+=(-drive "file=${QNX_IMAGE_PATH},format=qcow2,if=virtio,index=0")
+            ;;
+        *.img|*.raw|*.hdd)
+            args+=(-drive "file=${QNX_IMAGE_PATH},format=raw,if=ide,index=0")
+            ;;
+        *.iso)
+            args+=(-drive "file=${QNX_IMAGE_PATH},format=raw,media=cdrom")
+            ;;
+        *.ifs)
+            args+=(-kernel "$QNX_IMAGE_PATH")
+            ;;
+        *)
+            die 5 "unsupported image format: $QNX_IMAGE_PATH (expected .img, .vmdk, .qcow2, .iso or .ifs)"
+            ;;
+    esac
+else
+    args+=(-drive "file=${QNX_IMAGE_PATH},format=raw,if=ide,index=0")
+fi
+
+if [ "$HEADLESS" -eq 1 ]; then
+    args+=(-nographic)
+else
+    args+=(-serial mon:stdio)
+fi
+
+# No -machine/-cpu overrides on purpose: the QNX 8.0 target image ships its own
+# BSP and boots on the QEMU defaults (q35 + qemu64) that QNX documents.
+
+if [ -n "$QNX_EXTRA_ARGS" ]; then
+    # Deliberate word splitting: QNX_EXTRA_ARGS is a flag list, not a filename.
+    # shellcheck disable=SC2206
+    args+=($QNX_EXTRA_ARGS)
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    [ "$MISSING_IMAGE" -eq 1 ] && printf 'warning: no image found; showing the command with a placeholder path\n' >&2
+    printf '%s' "$QEMU"
+    printf ' %q' "${args[@]}"
+    printf '\n'
+    exit 0
+fi
+
+printf '== booting QNX 8.0 under QEMU ==\n'
+printf '   image : %s\n' "$QNX_IMAGE_PATH"
+printf '   ram   : %s   cpus: %s   headless: %s\n' "$QNX_RAM" "$QNX_CPUS" "$HEADLESS"
+printf '   ssh   : ssh -p %s root@localhost\n' "$QNX_SSH_PORT"
+printf '   app   : http://localhost:%s/\n' "$QNX_APP_PORT"
+printf '   quit  : Ctrl-A then X\n\n'
+
+exec "$QEMU" "${args[@]}"
