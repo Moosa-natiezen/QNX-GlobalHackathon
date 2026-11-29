@@ -1,7 +1,9 @@
-# QNX Global Hackathon — <PROJECT NAME>
+# QNX-Pulse — Live Microkernel IPC, Thread Priority & Real-Time Jitter Inspector
 
-> **Status:** scaffold only. Project idea, implementation, and evidence are not yet in place.
-> Placeholders below are marked `<...>` and `TODO:` and must be replaced before submission.
+> **Target:** QNX Neutrino RTOS **8.0** (QNX SDP 8.0 / QNX Everywhere), `x86_64`.
+> **Status:** Phase 1 (protocol + `/dev/pulse` resource manager + stress client + multi-binary
+> build) is written but has **not been built or run on QNX yet**. Everything under
+> "Runtime status" is labelled accordingly; see [Phase 1 status](#phase-1-status).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -9,30 +11,113 @@
 
 ## Project Overview
 
-<!-- TODO: 2–4 sentences. What the system does, who it is for, and the single
-     QNX 8.0 capability that makes it possible or materially better. -->
+`QNX-Pulse` is a live inspector for the two things that decide whether a QNX system is
+actually real-time: **how threads are scheduled** and **how late they really wake up**.
 
-`<PROJECT NAME>` is `<one-line description>`.
-
-- **Problem:** `<what breaks or is missing today>`
-- **Approach:** `<how the QNX 8.0 target solves it>`
-- **QNX-native mechanism:** `<message passing / resource manager / procnto service / verified POSIX build>`
+- **Problem:** QNX gives you the raw material (`/proc` under procnto, `pidin`, `tracelog`),
+  but nothing ties a scheduled thread priority to the jitter that priority is supposed to
+  buy. When a control loop misses its deadline, the answer is scattered across three tools
+  and a guess.
+- **Approach:** a small resource manager owns `/dev/pulse` and is the single collection
+  point. Any thread can push a telemetry record to it with `devctl()`, the same process
+  reads the live process/thread/priority census out of `/proc`, and one self-contained
+  web view (Phase 2) renders both over port 8000.
+- **QNX-native mechanism:** message passing and a resource manager, not sampling. The
+  measurement itself is taken on the kernel's own time base with `ClockCycles()` scaled by
+  `SYSPAGE_ENTRY(qtime)->cycles_per_sec`, so a reported "41 us late" is a real nanosecond
+  number from the guest kernel, not a host-side estimate.
 
 ### Key features
 
 | # | Feature | QNX 8.0 mechanism used |
 | - | ------- | ---------------------- |
-| 1 | `<feature>` | `<MsgSend/MsgReceive, resmgr_attach, pulse, ...>` |
-| 2 | `<feature>` | `<...>` |
+| 1 | Custom telemetry device `/dev/pulse`, readable with plain `cat` | `resmgr_attach`, `iofunc_func_init`, custom `io_devctl` + `io_read` |
+| 2 | Clients submit events without sharing memory or files | `devctl()` -> `MsgSend`/`MsgReceive`/`MsgReply` in the resource manager loop |
+| 3 | Live process / thread / priority census | `/proc/<pid>/as` + `DCMD_PROC_INFO` + `DCMD_PROC_TIDSTATUS` |
+| 4 | Real wake-up jitter for `SCHED_FIFO` / `SCHED_RR` threads | `pthread_attr_setschedpolicy` + `clock_nanosleep(TIMER_ABSTIME)` + `ClockCycles` |
+| 5 | Pulse transport proven before any UI exists | `ChannelCreate`, `ConnectAttach`, `MsgDeliverEvent`, `MsgReceivePulse` (`pulsed --self-test`) |
+| 6 | UI served entirely from `pulsed` memory, no CDN and no files on QNX | generated C header embedded at build time (Phase 2) |
 
 ---
 
 ## Hackathon Category
 
-- **Category:** `<Autonomous / Automotive / Industrial / Medical / Networking / Safety-Critical / Other>`
-- **Track / Tier:** `<as defined by the QNX Global Hackathon rules>`
-- **Team:** `<names / handles>`
+- **Category:** **Developer Tooling & Host Tools**
+- **Stacked awards:** **Best Use of QNX-specific Technologies** (resource manager, message
+  passing, pulses, procnto observability) and **Best Codelab** (each phase is a
+  copy-pasteable sequence: build, package, boot, self-test, inspect).
+- **Team:** Muhammad Moosa Qureshi ([@Moosa-natiezen](https://github.com/Moosa-natiezen))
 - **Repository:** <https://github.com/Moosa-natiezen/QNX-GlobalHackathon>
+
+---
+
+## QNX-Pulse System Architecture
+
+```
+                 QNX Neutrino 8.0 guest (x86_64, under QEMU)
+ +---------------------------+          +---------------------------------------------+
+ | pulse_stress              |          | pulsed                                      |
+ |                           |          |                                             |
+ |  SCHED_FIFO / SCHED_RR    | devctl() |  /dev/pulse      <- resmgr_attach()         |
+ |  measurement thread       | DCMD_    |    io_devctl()   -> DCMD_PULSE_EMIT         |
+ |                           | PULSE_   |                     DCMD_PULSE_SNAPSHOT     |
+ |  ClockCycles() +          | EMIT     |    io_read()     -> `cat /dev/pulse`        |
+ |  qtime->cycles_per_sec    | -------> |                                             |
+ |  = jitter in nanoseconds  |          |  /proc inspector                            |
+ +---------------------------+          |    /proc/<pid>/as + DCMD_PROC_INFO          |
+                                        |    DCMD_PROC_TIDSTATUS -> prio + policy     |
+                                        |                                             |
+                                        |  Phase 2: HTTP + SSE on :8000, UI bytes     |
+                                        |  compiled into the binary (generated header)|
+                                        +----------------------+----------------------+
+                                                               |
+ host side                                                     |
+ browser  <============== QEMU hostfwd tcp::8000-:8000 =======+
+```
+
+Data flow in one line: a thread measures its own lateness, ships a `pulse_event_t` to a
+resource manager, and the resource manager mixes those events with the kernel's own view
+of every process and thread.
+
+---
+
+## QNX 8.0 API Evidence
+
+Every row is a real QNX surface this project depends on, and where it lives in the tree.
+Nothing here is a host-only substitute.
+
+| QNX 8.0 API | Where | What it proves |
+| ----------- | ----- | -------------- |
+| `resmgr_attach`, `iofunc_func_init`, `io_devctl`, `io_read` | `src/pulsed.c` | `/dev/pulse` is a genuine entry in the process manager namespace, not a file the app invents |
+| `MsgSend` / `MsgReceive` / `MsgReply` | client side: `devctl()` in `src/pulse_stress.c` (device control is `ConnectAttach` + `MsgSend` + `MsgReceive`). server side: `dispatch_block()` / `dispatch_handler()` in `src/pulsed.c` | client and server talk through the kernel, with no shared memory or file hand-off |
+| `MsgReceivePulse` (+ `ChannelCreate`, `ConnectAttach`, `MsgDeliverEvent`) | `pulsed --self-test` | the pulse event path works on this kernel before any client is trusted |
+| `_PULSE_CODE_COIDDEATH` | **Phase 2, not compiled yet.** Phase 1 attributes client exit from the client-reported `PULSE_EVT_CLIENT_EXIT` record | kernel-side client-death detection (planned; see Phase 1 status) |
+| `DCMD_PROC_INFO` | `/proc` walk in `src/pulsed.c` | process and thread counts come from procnto, not from `ps` parsing |
+| `DCMD_PROC_TIDSTATUS` | `/proc` walk in `src/pulsed.c`, walking TIDs until `ESRCH` | per-thread `real_priority` and scheduling `policy` (`SCHED_FIFO` / `SCHED_RR` / other) |
+| `ClockCycles` + `SYSPAGE_ENTRY(qtime)->cycles_per_sec` | `src/pulse_stress.c` (measurement), `src/pulsed.c` (uptime, summary) | latency is measured in the guest kernel's cycle counter and converted to ns without host involvement |
+| `pthread_attr_setinheritsched`, `pthread_attr_setschedpolicy`, `pthread_attr_setschedparam`, `SchedGet` | `src/pulse_stress.c` | a real-time thread is created with an explicitly requested `SCHED_FIFO`/`SCHED_RR` policy and priority instead of inheriting the creator's |
+
+The shared wire format for all of this is `include/pulse_protocol.h`: event record,
+summary counters, and the `__DIOT`/`__DIOF` devctl commands that carry them.
+
+---
+
+## Phase 1 status
+
+Honest accounting, because a scaffold is not a demo.
+
+| Piece | State |
+| ----- | ----- |
+| `include/pulse_protocol.h` | written: event struct, summary counters, `DCMD_PULSE_EMIT` (`__DIOT`), `DCMD_PULSE_SNAPSHOT` (`__DIOF`) |
+| `src/pulsed.c` | written: `/dev/pulse` resource manager, `/proc` + `DCMD_PROC_TIDSTATUS` census, `--once`, `--self-test`, daemon mode |
+| `src/pulse_stress.c` | written: `SCHED_FIFO`/`SCHED_RR` jitter thread, `devctl()` reporting, summary stats |
+| `Makefile` | three binaries + `make package`; recipe selection checked with `make -n` in the POSIX and `cmd.exe` branches |
+| `qcc` build of the two new binaries | **UNVERIFIED: no QNX SDP 8.0 in the authoring environment** |
+| any QNX/QEMU run | **UNVERIFIED: not executed, no evidence captured yet** |
+| Phase 2 (embedded UI, `:8000` HTTP/SSE, `_PULSE_CODE_COIDDEATH`) | not started |
+
+Anything not executed is labelled **UNVERIFIED** here and must stay labelled until the log
+is committed under `docs/evidence/`.
 
 ---
 
@@ -41,13 +126,13 @@
 | Item | Value |
 | ---- | ----- |
 | Target OS | QNX Neutrino RTOS 8.0 (QNX SDP 8.0 / QNX Everywhere) |
-| SDP version | `QNX_SDP_VERSION=<8.0.x>` |
-| Target architecture | `<x86_64 \| aarch64>` |
-| Compiler | `<qcc \| ntox86_64-gcc \| ntoaarch64-gcc>` |
-| C/C++ standard | `<C17 / C++17>` |
-| Build system | `<CMake 3.x with cmake/qnx-<arch>.cmake \| QNX recursive Makefiles>` |
-| Emulation / hardware | `<qemu-system-x86_64, image: local only, not committed \| target board: ...>` |
-| Host OS used | `<Ubuntu 24.04 / Windows 11 + WSL2 / macOS>` |
+| SDP version | `QNX_SDP_VERSION` as printed by `scripts/verify-env.sh` / `scripts\win\verify-env.ps1` |
+| Target architecture | `x86_64` (`gcc_ntox86_64`); `aarch64` via `make QNX_ARCH=gcc_ntoaarch64` |
+| Compiler | `qcc` (`-Vgcc_ntox86_64`) |
+| Language | C (gnu11, the qcc default); no third-party runtime dependencies |
+| Build system | GNU Make driven by the QNX env (`Makefile` selects its recipes from the shell make actually uses) |
+| Emulation | `qemu-system-x86_64`, image built locally with `mkqnximage` (never committed) |
+| Host OS used | Windows 11 (PowerShell path) and Linux/WSL (POSIX path); both script sets are kept in sync |
 
 ```bash
 # Paste verbatim output of your SDK environment check
@@ -57,76 +142,93 @@
 
 ---
 
-## Architecture & Evidence of QNX 8.0 Use
-
-<!-- TODO: diagram + the concrete QNX API surface. Evidence must be reproducible. -->
-
-```
-<component A> ──MsgSend/MsgReceive──▶ <component B (resource manager: /dev/...)>
-        ▲                                        │
-        └────────── pulse / dispatch ─────────────┘
-```
-
-### QNX API surface
-
-| File | QNX API used | Why QNX 8.0 specifically |
-| ---- | ------------ | ------------------------ |
-| `src/<file>.c` | `ChannelCreate`, `MsgReceive`, `MsgReply` | `<reason>` |
-| `src/<file>.c` | `resmgr_attach`, `dispatch_create_channel` | `<reason>` |
-| `src/<file>.c` | `pidin` / `/proc/<pid>/` observability | `<reason>` |
-
-### Evidence (committed under `docs/evidence/`)
-
-- [ ] `build.log` — cross-compile output, ending in `file build/<target>` → `for QNX Neutrino`
-- [ ] `qemu-boot.log` — serial console from `procnto-smp` boot to shell prompt
-- [ ] `run.log` — payload output exercising `<QNX API>`
-- [ ] `pidin.txt` / `sin.txt` — process and namespace snapshots
-- [ ] `qnx-version.txt` — guest `uname -a` / procnto banner
-
-Anything not actually executed is labelled **UNVERIFIED** below:
-`<UNVERIFIED: ...>`
-
----
-
-## Step-by-Step Build & QEMU Run Instructions
+## Step-by-Step Build & QEMU Run
 
 ### 0. Prerequisites
 
 ```bash
-# QNX SDP 8.0 installed locally; license key in the SDK's standard location (never committed)
-export QNX_SDP_DIR="${QNX_SDP_DIR:-$HOME/qnx800}"
+export QNX_SDP_DIR="${QNX_SDP_DIR:-$HOME/qnx800}"     # QNX SDP 8.0 installed locally
 export QNX_TARGET_IMAGE="/absolute/path/to/local/qnx800-qemu.img"   # not in this repo
-command -v qemu-system-x86_64 cmake git
+command -v qemu-system-x86_64 make git
 ```
 
-### 1. Build
+### 1. Build all three binaries
 
 ```bash
 source "$QNX_SDP_DIR/qnxsdp-env.sh"
-echo "$QNX_SDP_VERSION"; which qcc
+make                       # -> build/hello_qnx, build/pulsed, build/pulse_stress
 
-cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=cmake/qnx-x86_64.cmake -DQNX_TARGET_ARCH=x86_64
-cmake --build build -j"$(nproc)"
-
-file build/<target>   # expect: ELF 64-bit ... for QNX Neutrino
+file build/pulsed          # expect: ELF 64-bit ... for QNX Neutrino
 ```
 
-<details>
-<summary>Make-based alternative</summary>
+`make` builds `src/hello_qnx.c` (toolchain smoke test, kept intact) and the two QNX-Pulse
+binaries, each with
+`qcc -Vgcc_ntox86_64 -g -O2 -Wall -Wextra -D_QNX_SOURCE -Iinclude`.
+
+### 2. Package the payload
 
 ```bash
-source "$QNX_SDP_DIR/qnxsdp-env.sh"
-make -C src -j"$(nproc)"
+make package               # -> build/payload.tar [hello_qnx pulsed pulse_stress]
 ```
-</details>
 
-### 1b. Native Windows host (PowerShell)
+The tar holds bare file names, so the guest untars it straight into a directory. With
+`build/payload.tar` present, `scripts/run-qemu.sh` (and `scripts\win\run-qemu.ps1`)
+attaches it as a second raw IDE disk automatically and prints
+`payload: build/payload.tar (guest /dev/hd1)`. Use `--no-payload` to suppress it.
+
+### 3. Boot QNX 8.0 under QEMU
+
+```bash
+./scripts/run-qemu.sh -n   # dry run: print the exact qemu command line
+./scripts/run-qemu.sh      # headless boot, serial console, ssh on 2222, app port 8000
+```
+
+### 4. Deploy and run in the guest
+
+```bash
+tar -xf /dev/hd1 -C /data/home/root && chmod +x /data/home/root/*
+```
+
+```bash
+# 1. Prove /proc inspection, ClockCycles and the pulse path (no daemon needed)
+/data/home/root/pulsed --self-test
+
+# 2. Prove the resource manager registers, then exit (ls in a second shell during it)
+/data/home/root/pulsed --once
+ls -l /dev/pulse
+
+# 3. Serve for real, then measure
+/data/home/root/pulsed &
+/data/home/root/pulse_stress --iterations 500 --period-us 1000 --priority 20
+cat /dev/pulse
+
+# 4. Cross-check against the tools QNX already ships
+pidin | head -20
+sin
+```
+
+Expected shape of the output (values come from the guest, not from this document):
+
+```text
+pulsed --self-test (protocol v1, event 64 B, summary 96 B)
+  /proc     : 14 processes, 37 threads (fifo 2, rr 1, other 34, max prio 63)
+  clock     : delay(50) took ... cycles = ... ns
+  pulse     : code 3 value 42 (ok)
+  accounting: 1 event(s), latency min 1234 ns, max 1234 ns
+
+RESULT: OK -- /proc, ClockCycles and pulse paths work
+```
+
+> **UNVERIFIED:** the block above shows the intended shape only. No QNX 8.0 run has been
+> captured yet, so nothing here may be quoted as measured output.
+
+### 5. Native Windows host (PowerShell)
 
 Path B: QNX SDP 8.0 **for Windows** (`qnxsdp-env.bat`) plus Windows QEMU. The Linux
 `scripts/*.sh` helpers stay as they are; the PowerShell equivalents live in `scripts\win\`.
 
 ```powershell
-# one command: env -> make -> image -> headless QEMU boot -> serial smoke test
+# one command: env -> make -> payload.tar -> image -> headless QEMU boot -> serial smoke test
 powershell -ExecutionPolicy Bypass -File .\scripts\win\smoke-test.ps1
 
 # import the SDK into the current shell and check every tool
@@ -141,43 +243,29 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win\smoke-test.ps1
 
 | Script | Purpose |
 | ------ | ------- |
-| `scripts\win\verify-env.ps1` | find `qnxsdp-env.bat` (`$env:QNX_SDP_ROOT`, `%USERPROFILE%\qnx800`, `C:\qnx800`, `D:\qnx800`), import `QNX_HOST`/`QNX_TARGET`, add `C:\Program Files\qemu` to `PATH`, check `qcc.exe -V`, `mkqnximage`, `make`, `qemu-system-x86_64.exe` |
-| `scripts\win\build-qnx-image.ps1` | `mkqnximage --type=qemu --arch=x86_64 --ssh-ident=... --build` -> `images\qnx800-x86_64.vmdk` (with the `sshd-auth` snippets) |
-| `scripts\win\run-qemu.ps1` | boot the image with user-mode networking (`ssh` on 2222, guest app on 8000), `-Headless` for a TCP serial console |
-| `scripts\win\smoke-test.ps1` | build + `build\payload.tar` + image + headless boot with the tar on a second raw IDE drive; untars and runs `build\hello_qnx` from the serial console (no sshd) |
+| `scripts\win\verify-env.ps1` | find `qnxsdp-env.bat`, import `QNX_HOST`/`QNX_TARGET`, add QEMU to `PATH`, check `qcc.exe`, `mkqnximage`, `make`, `qemu-system-x86_64.exe` |
+| `scripts\win\build-qnx-image.ps1` | `mkqnximage --type=qemu --arch=x86_64 --build` -> `images\qnx800-x86_64.vmdk` |
+| `scripts\win\run-qemu.ps1` | boot the image with user-mode networking (ssh on 2222, guest app on 8000), auto-attach `build\payload.tar` as `/dev/hd1`, `-Headless` for a TCP serial console |
+| `scripts\win\smoke-test.ps1` | build + `build\payload.tar` + image + headless boot; untars and runs the payload over the serial console (no sshd) |
 
-The `Makefile` picks its recipes from the shell GNU make actually uses, not from the
-OS alone: on Windows make runs Git for Windows' `/usr/bin/sh` whenever `sh.exe` is in
-`PATH` (and `cmd.exe` otherwise), so it emits `mkdir -p`/`rm -rf`/`command -v` for a
-POSIX shell and `if not exist … mkdir`/`rmdir /s /q`/`where` for `cmd.exe`. The QNX
-environment itself is validated with make's own `ifndef`/`$(error)`, which needs no
-shell at all — `make` works from `cmd.exe`, PowerShell and Git Bash, and `make clean`
-still works before the SDK is sourced.
+The `Makefile` picks its recipes from the shell GNU make actually uses, not from the OS
+alone: on Windows make runs Git for Windows' `/usr/bin/sh` whenever `sh.exe` is in `PATH`
+(and `cmd.exe` otherwise), so it emits `mkdir -p`/`rm -rf`/`command -v` for a POSIX shell
+and `if not exist ... mkdir`/`rmdir /s /q`/`where` for `cmd.exe`. `make package` works in
+both because `tar` is a single command line with the same arguments in either shell.
 
-### 2. Boot QNX 8.0 under QEMU
+---
 
-```bash
-qemu-system-x86_64 -m 1024 -smp 2 \
-  -kernel "$QNX_TARGET_IMAGE" \
-  -append "if=ide" \
-  -serial mon:stdio -display none -no-reboot
-```
+## Evidence (committed under `docs/evidence/`)
 
-### 3. Run the payload in the guest
+- [ ] `build.log` - cross-compile output, ending in `file build/pulsed` -> `for QNX Neutrino`
+- [ ] `qemu-boot.log` - serial console from `procnto-smp` boot to shell prompt
+- [ ] `selftest.log` - `pulsed --self-test` output
+- [ ] `stress.log` - `pulse_stress` run plus `cat /dev/pulse`
+- [ ] `pidin.txt` / `sin.txt` - process and namespace snapshots showing `/dev/pulse`
+- [ ] `qnx-version.txt` - guest `uname -a` / procnto banner
 
-```bash
-# after the guest shell prompt appears
-ls -l /mnt/<target> && chmod +x /mnt/<target>
-/mnt/<target>
-pidin | head -20
-sin
-```
-
-### 4. Expected output
-
-```text
-<paste the real output you captured — this section must match docs/evidence/run.log>
-```
+None of these exist yet: **UNVERIFIED**.
 
 ---
 
@@ -185,21 +273,22 @@ sin
 
 - **Video:** `<https://youtu.be/... or https://drive.google.com/...>`
 - **Length:** `<mm:ss>`
-- **What it shows:** `<demo flow in 3–5 bullets>`
+- **What it shows:** `<demo flow in 3-5 bullets>`
 
 ---
 
 ## Repository Layout
 
 ```
-AGENTS.md      agent guardrails (QNX 8.0 constraints, evidence rules)
-.freebuff/     Forge/Freebuff workflow notes
-src/           application sources
-scripts/       build + QEMU launch helpers
+AGENTS.md      agent guardrails + locked QNX-Pulse architecture (section 8)
+include/       pulse_protocol.h - shared /dev/pulse wire format
+src/           pulsed.c, pulse_stress.c, hello_qnx.c
+scripts/       build + QEMU launch helpers (.sh and win/*.ps1 kept in sync)
 cmake/         QNX toolchain files
 docs/          design notes and docs/evidence/
+web/           index.html, embedded at build time (Phase 2, not present yet)
 ```
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT - see [LICENSE](LICENSE).

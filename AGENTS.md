@@ -1,17 +1,22 @@
 # AGENTS.md — QNX Global Hackathon Baseline (QNX SDP 8.0)
 
 This file is the operating contract for every agent or human working in this repository.
-It is intentionally implementation-agnostic: the repository is a **harness** for the QNX
-Global Hackathon. No project idea, feature, or application code lives here yet.
+The project is **locked** to **QNX-Pulse** (section 8); the guardrails in sections 2-6 still
+govern every change to it. Anything in this repository is judged by QNX 8.0 reality, not by
+how plausible it looks on a host.
 
 ---
 
-## 1. Scope of the baseline
+## 1. Scope
 
-- This repo currently contains **only** the environment scaffold: agent guardrails,
-  hackathon compliance files, and empty `src/`, `scripts/`, `cmake/`, `docs/` trees.
-- Do not add an application, a demo, or a project idea until the maintainer explicitly
-  asks for one.
+- The repository holds the environment scaffold (guardrails, compliance files, build and
+  QEMU helpers) plus the **QNX-Pulse Phase 1** implementation described in section 8.
+- **Phase 1 is the current scope:** shared protocol header, `/dev/pulse` resource manager,
+  `/proc` inspector, stress client, and the multi-binary `make` pipeline. Do not start
+  Phase 2 (embedded UI, HTTP/SSE on port 8000) until the maintainer asks for it.
+- `src/hello_qnx.c` is the toolchain smoke test and must keep working; keep it intact and
+  in the payload. `scripts/` is shared tooling: change it minimally and keep every `.sh`
+  file and its `scripts/win/*.ps1` counterpart consistent.
 
 ---
 
@@ -112,7 +117,7 @@ ntox86_64-objdump -p build/<target> | head
 
 ---
 
-## 6. Definition of done for a feature (applies later, not to this baseline)
+## 6. Definition of done for a feature
 
 1. Cross-compiled for QNX 8.0 with the recorded toolchain, zero warnings policy documented.
 2. Uses a QNX-native API surface per section 3, verified against SDK headers.
@@ -130,8 +135,64 @@ README.md                 hackathon submission template (placeholders to fill)
 LICENSE                   MIT — detected by GitHub "About"
 .gitignore                build output, VM images, IDE caches, secrets
 .freebuff/                Forge/Freebuff workflow notes (see .freebuff/README.md)
-src/                      application sources            (empty placeholder)
-scripts/                  build / QEMU launch helpers     (empty placeholder)
-cmake/                    QNX toolchain files             (empty placeholder)
-docs/                     design notes + evidence         (empty placeholder)
+include/                  pulse_protocol.h - shared /dev/pulse wire format
+src/pulsed.c              /dev/pulse resource manager + /proc inspector
+src/pulse_stress.c        SCHED_FIFO/SCHED_RR jitter and fault client
+src/hello_qnx.c           QNX 8.0 toolchain smoke test (kept intact)
+scripts/                  build / QEMU launch helpers     (.sh + win/*.ps1 pairs)
+cmake/                    QNX toolchain files
+web/                      index.html embedded at build time (Phase 2, absent)
+docs/                     design notes + docs/evidence/
 ```
+
+---
+
+## 8. Locked project architecture -- QNX-Pulse
+
+**QNX-Pulse** -- *Live Microkernel IPC, Thread Priority & Real-Time Jitter Inspector for
+QNX Neutrino 8.0*. This is the hackathon submission; the scope below does not drift.
+
+| Item | Locked value |
+| ---- | ------------ |
+| Main category | **Developer Tooling & Host Tools** |
+| Stacked awards | **Best Use of QNX-specific Technologies**, **Best Codelab** |
+| Target | QNX Neutrino RTOS 8.0, `x86_64`, `qcc -Vgcc_ntox86_64` |
+| Language | C (gnu11), no third-party runtime dependencies |
+
+### 8.1 Binaries
+
+| Binary | Source | Role |
+| ------ | ------ | ---- |
+| `pulsed` | `src/pulsed.c` | Custom `/dev/pulse` resource manager (`resmgr_attach`, `io_devctl`, `io_read`), `/proc` thread and IPC inspector (`DCMD_PROC_INFO`, `DCMD_PROC_TIDSTATUS`), and -- in Phase 2 -- an embedded port 8000 HTTP/SSE server that serves the UI from memory |
+| `pulse_stress` | `src/pulse_stress.c` | Real-time `SCHED_FIFO`/`SCHED_RR` workload and fault generator: `ClockCycles()` + `SYSPAGE_ENTRY(qtime)->cycles_per_sec` jitter in nanoseconds, records submitted with `devctl(DCMD_PULSE_EMIT)` |
+| `hello_qnx` | `src/hello_qnx.c` | Toolchain smoke test. Kept intact and shipped in the payload; not part of the product |
+
+Both product binaries share `include/pulse_protocol.h`. The wire format is defined there
+and nowhere else -- never duplicate a struct or a `devctl()` command constant.
+
+### 8.2 Hard constraint: the UI is embedded, never fetched
+
+`web/index.html` is converted into a generated C header **at build time** (a `make` rule
+that emits e.g. `build/web_index_html.h` as a `const unsigned char[]`) and compiled into
+`pulsed`.
+
+Therefore:
+
+- No CDN `<script>`/`<link>`, no web fonts, no remote images, no request to anything
+  outside the guest.
+- No runtime file access on QNX: `pulsed` serves the entire UI from its own memory. The
+  QEMU guest has no repository on disk and `build/payload.tar` contains binaries only.
+- All CSS and JS is inline in `web/index.html`, so one generated header carries the whole
+  UI.
+- The generated header is build output: it lives under `build/`, stays untracked, and is
+  regenerated by `make`. Never commit it, and never check in a hand-edited copy.
+
+### 8.3 Phases
+
+| Phase | Scope | State |
+| ----- | ----- | ----- |
+| 1 | Protocol header, `/dev/pulse` resmgr, `/proc` inspector, `pulse_stress`, multi-binary `make` and `make package` | code written; **not built or run on QNX yet** |
+| 2 | Generated `web_index_html.h`, HTTP + SSE on port 8000, `_PULSE_CODE_COIDDEATH` client-death attribution, live browser view | not started |
+
+Nothing in Phase 1 may be presented as working until its output is captured from a real
+QNX 8.0 run under `docs/evidence/`.

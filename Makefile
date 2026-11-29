@@ -3,7 +3,9 @@
 #
 # Linux / macOS / WSL (sh):
 #   source scripts/verify-env.sh     # exports QNX_HOST / QNX_TARGET / PATH
-#   make                             # -> build/hello_qnx  (QNX x86_64 ELF)
+#   make                             # -> build/hello_qnx   (QNX x86_64 ELF)
+#                                       build/pulsed
+#                                       build/pulse_stress
 #   make package                     # -> build/payload.tar (guest /dev/hd1)
 #   make clean
 #
@@ -24,20 +26,31 @@
 # no shell at all, so the diagnostic is identical in every shell.
 # ---------------------------------------------------------------------------
 
-QNX_ARCH ?= gcc_ntox86_64
-BUILD_DIR ?= build
-TARGET    ?= $(BUILD_DIR)/hello_qnx
-PAYLOAD   ?= $(BUILD_DIR)/payload.tar
-SRC       ?= src/hello_qnx.c
+QNX_ARCH   ?= gcc_ntox86_64
+BUILD_DIR  ?= build
+TARGET     ?= $(BUILD_DIR)/hello_qnx
+APP        ?= $(BUILD_DIR)/pulsed
+STRESS     ?= $(BUILD_DIR)/pulse_stress
+PAYLOAD    ?= $(BUILD_DIR)/payload.tar
+SRC        ?= src/hello_qnx.c
+APP_SRC    ?= src/pulsed.c
+STRESS_SRC ?= src/pulse_stress.c
+PROTOCOL   ?= include/pulse_protocol.h
+
+# Everything `make` builds and `make package` ships to the guest.
+BINARIES := $(TARGET) $(APP) $(STRESS)
 
 # Make predefines CC=cc, so only replace that default (never a user override).
 ifeq ($(origin CC),default)
 CC := qcc
 endif
 
-CFLAGS  ?= -V$(QNX_ARCH) -g -O2 -Wall -Wextra -D_QNX_SOURCE
-LDFLAGS ?=
-OBJDUMP ?= ntox86_64-objdump
+# -Iinclude lives in CPPFLAGS so that `make CFLAGS=...` cannot drop the
+# project headers by accident.
+CPPFLAGS ?= -Iinclude
+CFLAGS   ?= -V$(QNX_ARCH) -g -O2 -Wall -Wextra -D_QNX_SOURCE
+LDFLAGS  ?=
+OBJDUMP  ?= ntox86_64-objdump
 
 # --- which shell will run the recipes ---------------------------------------
 # /bin/sh, bash, dash, zsh, and Git for Windows' C:/.../usr/bin/sh.exe all end
@@ -80,7 +93,7 @@ SHOW_BINARY  = where file >nul 2>&1 && file "$(TARGET)" || echo [INFO] 'file' is
 endif
 
 .PHONY: all clean check-env verify package
-all: check-env $(TARGET)
+all: check-env $(BINARIES)
 
 # $(info ...) prints without starting a shell, so the summary is byte-identical
 # under /usr/bin/sh and cmd.exe.
@@ -91,20 +104,31 @@ check-env:
 	@$(CHECK_TOOL)
 
 $(TARGET): $(SRC) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS)
 	@echo built: $@
 	@$(SHOW_BINARY)
+
+# QNX-Pulse binaries. Both include the shared protocol header, so touching it
+# rebuilds them; neither needs anything beyond libc on QNX.
+$(APP): $(APP_SRC) $(PROTOCOL) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS)
+	@echo built: $@
+
+$(STRESS): $(STRESS_SRC) $(PROTOCOL) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS)
+	@echo built: $@
 
 $(BUILD_DIR):
 	@$(MKDIR_BUILD)
 
-# Package the binary as a tar so run-qemu.sh / run-qemu.ps1 can attach it as a
-# second raw IDE disk (/dev/hd1 in the guest). tar.exe ships in System32 on
+# Package the binaries as a tar so run-qemu.sh / run-qemu.ps1 can attach it as
+# a second raw IDE disk (/dev/hd1 in the guest). tar.exe ships in System32 on
 # Windows 10/11, so this single recipe is valid under /usr/bin/sh and cmd.exe
-# alike - no shell-specific fragment needed.
+# alike - no shell-specific fragment needed. The archive holds bare file names,
+# so the guest can untar it straight into /data/home/root.
 package: all
-	@tar -cf "$(PAYLOAD)" -C "$(BUILD_DIR)" $(notdir $(TARGET))
-	@echo packaged: $(PAYLOAD)
+	@tar -cf "$(PAYLOAD)" -C "$(BUILD_DIR)" $(notdir $(BINARIES))
+	@echo packaged: $(PAYLOAD) [$(notdir $(BINARIES))]
 
 # Re-check the produced binary really is a QNX Neutrino ELF.
 ifeq ($(POSIX_SH),1)
