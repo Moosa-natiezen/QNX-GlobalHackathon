@@ -57,6 +57,19 @@
 #error "pulsed must be cross-compiled for QNX Neutrino 8.0 (qcc -Vgcc_ntox86_64)."
 #endif
 
+/* QNX 8.0 type hooks -- must precede every QNX header below.
+ *
+ * <sys/resmgr.h> defaults RESMGR_OCB_T to void unless it is already defined,
+ * and <sys/iofunc.h> does the same for IOFUNC_OCB_T. With those defaults in
+ * place, `RESMGR_OCB_T *ocb` is a plain `void *` and every `ocb->field` is a
+ * hard error under qcc 8.0:
+ *   error: request for member 'offset' in something not a structure or union
+ * Pin both hooks to the standard iofunc OCB so the handler signatures match
+ * resmgr_io_funcs_t and the OCB fields are reachable. <sys/dispatch.h>
+ * includes <sys/resmgr.h>, so these defines go first. */
+#define RESMGR_OCB_T iofunc_ocb_t
+#define IOFUNC_OCB_T iofunc_ocb_t
+
 #include <sys/dispatch.h>
 #include <sys/iofunc.h>
 #include <sys/neutrino.h>
@@ -440,6 +453,9 @@ static void pulse_format_summary(char *buf, size_t len, size_t *used)
 
 static int pulse_io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
 {
+    /* The dispatch layer hands back whatever RESMGR_OCB_T is; the explicit
+     * cast keeps this correct even if a future build forgets the define. */
+    iofunc_ocb_t *iocb = (iofunc_ocb_t *)ocb;
     size_t used = 0;
     size_t off;
     size_t nbytes;
@@ -455,7 +471,7 @@ static int pulse_io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *oc
     }
 
     pulse_format_summary(g_text, sizeof g_text, &used);
-    off = (ocb->offset > 0) ? (size_t)ocb->offset : 0u;
+    off = (iocb->offset > 0) ? (size_t)iocb->offset : 0u;
 
     if (off >= used) {
         _IO_SET_READ_NBYTES(ctp, 0);
@@ -473,18 +489,19 @@ static int pulse_io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *oc
 
     SETIOV(ctp->iov, g_text + off, nbytes);
     _IO_SET_READ_NBYTES(ctp, (int)nbytes);
-    ocb->offset += (off_t)nbytes;
+    iocb->offset += (off_t)nbytes;
 
     return _RESMGR_NPARTS(1);
 }
 
 static int pulse_io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
 {
+    iofunc_ocb_t *iocb = (iofunc_ocb_t *)ocb; /* see pulse_io_read() */
     int status;
 
     /* Let iofunc handle the standard DCMD_ALL_* commands; it returns
      * _RESMGR_DEFAULT for anything that belongs to us. */
-    if ((status = iofunc_devctl_default(ctp, msg, ocb)) != _RESMGR_DEFAULT) {
+    if ((status = iofunc_devctl_default(ctp, msg, iocb)) != _RESMGR_DEFAULT) {
         return status;
     }
 
