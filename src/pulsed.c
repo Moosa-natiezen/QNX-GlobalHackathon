@@ -1566,10 +1566,10 @@ static int pulse_serve(int once, int http_enabled, int http_port)
     printf("pulsed: %s attached (pid %d, clock %llu Hz)\n",
            PULSE_DEV_PATH, (int)getpid(),
            (unsigned long long)g_srv.cycles_per_sec);
-    pulse_print_snapshot();
-
     /* --once is a namespace check, and --self-test never gets here: neither may
-     * bind a port, so a verification run cannot collide with a live daemon. */
+     * bind a port, so a verification run cannot collide with a live daemon.
+     * Started before the summary is printed so the startup banner and
+     * `cat /dev/pulse` agree about whether the cockpit is listening. */
     if (http_enabled && !once) {
         if (pulse_http_start(http_port) == 0) {
             printf("pulsed: cockpit  http://127.0.0.1:%d/   "
@@ -1581,6 +1581,8 @@ static int pulse_serve(int once, int http_enabled, int http_port)
                             "%s is still served\n", http_port, PULSE_DEV_PATH);
         }
     }
+
+    pulse_print_snapshot();
 
     if (once) {
         /* Verification mode: the namespace entry is live while we hold it, so
