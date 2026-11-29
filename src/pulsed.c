@@ -57,21 +57,38 @@
 #error "pulsed must be cross-compiled for QNX Neutrino 8.0 (qcc -Vgcc_ntox86_64)."
 #endif
 
-/* QNX 8.0 type hooks -- must precede every QNX header below.
+/* QNX 8.0 include order is load-bearing, not style.
  *
- * <sys/resmgr.h> defaults RESMGR_OCB_T to void unless it is already defined,
- * and <sys/iofunc.h> does the same for IOFUNC_OCB_T. With those defaults in
- * place, `RESMGR_OCB_T *ocb` is a plain `void *` and every `ocb->field` is a
- * hard error under qcc 8.0:
- *   error: request for member 'offset' in something not a structure or union
- * Pin both hooks to the standard iofunc OCB so the handler signatures match
- * resmgr_io_funcs_t and the OCB fields are reachable. <sys/dispatch.h>
- * includes <sys/resmgr.h>, so these defines go first. */
-#define RESMGR_OCB_T iofunc_ocb_t
-#define IOFUNC_OCB_T iofunc_ocb_t
-
-#include <sys/dispatch.h>
+ * <sys/iofunc.h> is what declares the OCB type:
+ *     typedef struct _iofunc_ocb { ... off_t offset; ... } iofunc_ocb_t;
+ * <sys/dispatch.h> pulls in <sys/resmgr.h>, which declares every handler in
+ * resmgr_io_funcs_t with an OCB argument:
+ *     int (*read)(resmgr_context_t *, io_read_t *, RESMGR_OCB_T *);
+ *     int (*devctl)(resmgr_context_t *, io_devctl_t *, RESMGR_OCB_T *);
+ * so resmgr.h has to see the OCB type already declared. Including the
+ * dispatch/resmgr pair first (or pinning RESMGR_OCB_T before iofunc.h) makes
+ * qcc 8.0 report:
+ *   error: unknown type name 'iofunc_ocb_t'
+ *   error: 'resmgr_io_funcs_t' has no member named 'read'   (also 'devctl')
+ * -- one root cause: every member typed with RESMGR_OCB_T is discarded once
+ * that type fails to parse. The QNX SDP 8.0 C Library Reference states the
+ * rule for resmgr_io_funcs_t directly:
+ *   "In order to correctly define RESMGR_OCB_T, #include <sys/iofunc.h>
+ *    before <sys/resmgr.h>."
+ */
 #include <sys/iofunc.h>
+
+/* Pin the hooks only now that iofunc_ocb_t exists (guarded, so a header that
+ * already chose a different OCB type keeps it). Defining them any earlier is
+ * exactly what produced "unknown type name 'iofunc_ocb_t'". */
+#ifndef IOFUNC_OCB_T
+#define IOFUNC_OCB_T iofunc_ocb_t
+#endif
+#ifndef RESMGR_OCB_T
+#define RESMGR_OCB_T iofunc_ocb_t
+#endif
+
+#include <sys/dispatch.h> /* -> <sys/resmgr.h>, now with RESMGR_OCB_T known */
 #include <sys/neutrino.h>
 #include <sys/procfs.h>
 #include <sys/stat.h>
