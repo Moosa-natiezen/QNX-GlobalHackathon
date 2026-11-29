@@ -2,8 +2,8 @@
 
 > **Target:** QNX Neutrino RTOS **8.0** (QNX SDP 8.0 / QNX Everywhere), `x86_64`.
 > **Status:** Phase 1 (protocol + `/dev/pulse` resource manager + stress client + multi-binary
-> build) is written but has **not been built or run on QNX yet**. Everything under
-> "Runtime status" is labelled accordingly; see [Phase 1 status](#phase-1-status).
+> build) and Phase 2 (embedded HTTP/SSE cockpit on port 8000) are written but have **not been
+> built or run on QNX yet**. Everything is labelled accordingly; see [Phase status](#phase-status).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -36,7 +36,9 @@ actually real-time: **how threads are scheduled** and **how late they really wak
 | 3 | Live process / thread / priority census | `/proc/<pid>/as` + `DCMD_PROC_INFO` + `DCMD_PROC_TIDSTATUS` |
 | 4 | Real wake-up jitter for `SCHED_FIFO` / `SCHED_RR` threads | `pthread_attr_setschedpolicy` + `clock_nanosleep(TIMER_ABSTIME)` + `ClockCycles` |
 | 5 | Pulse transport proven before any UI exists | `ChannelCreate`, `ConnectAttach`, `MsgDeliverEvent`, `MsgReceivePulse` (`pulsed --self-test`) |
-| 6 | UI served entirely from `pulsed` memory, no CDN and no files on QNX | generated C header embedded at build time (Phase 2) |
+| 6 | UI served entirely from `pulsed` memory, no CDN and no files on QNX | generated `build/pulse_ui_asset.h` compiled into the daemon |
+| 7 | HTTP + Server-Sent Events telemetry on port 8000 | BSD sockets (`-lsocket`), one detached thread per client, 250 ms `text/event-stream` frames |
+| 8 | Browser-triggered real-time faults inside the guest | `posix_spawn` of `pulse_stress` from `POST /api/stress` |
 
 ---
 
@@ -91,7 +93,9 @@ Nothing here is a host-only substitute.
 | `resmgr_attach`, `iofunc_func_init`, `io_devctl`, `io_read` | `src/pulsed.c` | `/dev/pulse` is a genuine entry in the process manager namespace, not a file the app invents |
 | `MsgSend` / `MsgReceive` / `MsgReply` | client side: `devctl()` in `src/pulse_stress.c` (device control is `ConnectAttach` + `MsgSend` + `MsgReceive`). server side: `dispatch_block()` / `dispatch_handler()` in `src/pulsed.c` | client and server talk through the kernel, with no shared memory or file hand-off |
 | `MsgReceivePulse` (+ `ChannelCreate`, `ConnectAttach`, `MsgDeliverEvent`) | `pulsed --self-test` | the pulse event path works on this kernel before any client is trusted |
-| `_PULSE_CODE_COIDDEATH` | **Phase 2, not compiled yet.** Phase 1 attributes client exit from the client-reported `PULSE_EVT_CLIENT_EXIT` record | kernel-side client-death detection (planned; see Phase 1 status) |
+| `_PULSE_CODE_COIDDEATH` | **not implemented yet.** Client exit is still attributed from the client-reported `PULSE_EVT_CLIENT_EXIT` record, and an abandoned SSE stream ends its HTTP worker thread | kernel-side client-death attribution (remaining Phase 2 item) |
+| BSD sockets (`socket`, `bind`, `listen`, `accept`, `send`, `recv`) | HTTP threads in `src/pulsed.c`, linked with `-lsocket` | the cockpit is served by the daemon itself on QNX, not by a host-side proxy |
+| `posix_spawn` | `POST /api/stress` handler in `src/pulsed.c` | a browser click really starts a `SCHED_FIFO` workload inside the guest |
 | `DCMD_PROC_INFO` | `/proc` walk in `src/pulsed.c` | process and thread counts come from procnto, not from `ps` parsing |
 | `DCMD_PROC_TIDSTATUS` | `/proc` walk in `src/pulsed.c`, walking TIDs until `ESRCH` | per-thread `real_priority` and scheduling `policy` (`SCHED_FIFO` / `SCHED_RR` / other) |
 | `ClockCycles` + `SYSPAGE_ENTRY(qtime)->cycles_per_sec` | `src/pulse_stress.c` (measurement), `src/pulsed.c` (uptime, summary) | latency is measured in the guest kernel's cycle counter and converted to ns without host involvement |
@@ -102,19 +106,21 @@ summary counters, and the `__DIOT`/`__DIOF` devctl commands that carry them.
 
 ---
 
-## Phase 1 status
+## Phase status
 
 Honest accounting, because a scaffold is not a demo.
 
 | Piece | State |
 | ----- | ----- |
 | `include/pulse_protocol.h` | written: event struct, summary counters, `DCMD_PULSE_EMIT` (`__DIOT`), `DCMD_PULSE_SNAPSHOT` (`__DIOF`) |
-| `src/pulsed.c` | written: `/dev/pulse` resource manager, `/proc` + `DCMD_PROC_TIDSTATUS` census, `--once`, `--self-test`, daemon mode |
-| `src/pulse_stress.c` | written: `SCHED_FIFO`/`SCHED_RR` jitter thread, `devctl()` reporting, summary stats |
-| `Makefile` | three binaries + `make package`; recipe selection checked with `make -n` in the POSIX and `cmd.exe` branches |
-| `qcc` build of the two new binaries | **UNVERIFIED: no QNX SDP 8.0 in the authoring environment** |
+| `src/pulsed.c` (Phase 1) | written: `/dev/pulse` resource manager, `/proc` + `DCMD_PROC_TIDSTATUS` census, `--once`, `--self-test`, daemon mode |
+| `src/pulsed.c` (Phase 2) | written: `GET /`, `/api/snapshot`, `/api/events` (SSE), `POST /api/stress`, `--port N`, `--no-http`, `pthread_mutex_t`-guarded telemetry, cached `/proc` census |
+| `src/pulse_stress.c` | written: `SCHED_FIFO`/`SCHED_RR` jitter thread, `--mode normal|burst|inversion`, `devctl()` reporting, summary stats |
+| `web/index.html` | written: self-contained dark cockpit (inline CSS/JS/canvas, no CDN, no web fonts), embedded at build time |
+| `Makefile` | three binaries, generated UI header, `-lsocket` for `pulsed`, `make package` writing 0755 members; recipe selection checked with `make -n` in the POSIX and `cmd.exe` branches |
+| `qcc` build of the two new binaries | **UNVERIFIED: no QNX SDP 8.0 in the authoring environment.** The C sources were type-checked against stub headers with `gcc -fsyntax-only -Wall -Wextra` only |
 | any QNX/QEMU run | **UNVERIFIED: not executed, no evidence captured yet** |
-| Phase 2 (embedded UI, `:8000` HTTP/SSE, `_PULSE_CODE_COIDDEATH`) | not started |
+| `_PULSE_CODE_COIDDEATH` client-death attribution | not implemented |
 
 Anything not executed is labelled **UNVERIFIED** here and must stay labelled until the log
 is committed under `docs/evidence/`.
@@ -165,14 +171,26 @@ file build/pulsed          # expect: ELF 64-bit ... for QNX Neutrino
 binaries, each with
 `qcc -Vgcc_ntox86_64 -g -O2 -Wall -Wextra -D_QNX_SOURCE -Iinclude`.
 
+The cockpit is embedded, never fetched: before compiling `pulsed`, `make` runs
+`scripts/gen_ui_asset.py` to turn `web/index.html` into `build/pulse_ui_asset.h`, then
+compiles `pulsed` with `-Ibuild -lsocket`. Python 3 is a **build-host** requirement only
+(`python3` under a POSIX shell, `py` under `cmd.exe`; override with `make PYTHON=...`);
+nothing Python-related runs on QNX. The generated header is build output: it is
+git-ignored and regenerated on every change to the HTML.
+
 ### 2. Package the payload
 
 ```bash
 make package               # -> build/payload.tar [hello_qnx pulsed pulse_stress]
 ```
 
-The tar holds bare file names, so the guest untars it straight into a directory. With
-`build/payload.tar` present, `scripts/run-qemu.sh` (and `scripts\win\run-qemu.ps1`)
+The tar holds bare file names, so the guest untars it straight into a directory. Every
+member is written with mode **0755** by `scripts/package_payload.py` (which re-reads the
+archive to prove it), so extraction yields executable binaries on QNX without a manual
+`chmod +x` — including on a Windows host, where the cross-compiled files have no exec bit
+at all. If Python is missing the recipe falls back to plain `tar -cf` and warns.
+
+With `build/payload.tar` present, `scripts/run-qemu.sh` (and `scripts\win\run-qemu.ps1`)
 attaches it as a second raw IDE disk automatically and prints
 `payload: build/payload.tar (guest /dev/hd1)`. Use `--no-payload` to suppress it.
 
@@ -186,7 +204,7 @@ attaches it as a second raw IDE disk automatically and prints
 ### 4. Deploy and run in the guest
 
 ```bash
-tar -xf /dev/hd1 -C /data/home/root && chmod +x /data/home/root/*
+tar -xf /dev/hd1 -C /data/home/root      # members are already 0755
 ```
 
 ```bash
@@ -205,7 +223,25 @@ cat /dev/pulse
 # 4. Cross-check against the tools QNX already ships
 pidin | head -20
 sin
+
+# 5. Cockpit: pulsed now serves the UI from its own memory on 0.0.0.0:8000
+#    In the host browser: http://127.0.0.1:8000/   (QEMU hostfwd tcp::8000-:8000)
+#    Or from the host shell, without a browser:
+curl -s  http://127.0.0.1:8000/api/snapshot | head -c 400; echo
+curl -sN http://127.0.0.1:8000/api/events | head -3
+curl -s -X POST 'http://127.0.0.1:8000/api/stress?mode=burst'
+
+# CLI-only runs never bind a socket:
+/data/home/root/pulsed --no-http &
+/data/home/root/pulsed --port 8080 &
 ```
+
+| Endpoint | Purpose |
+| -------- | ------- |
+| `GET /` | the cockpit, served from `PULSE_UI_HTML` (no file access on QNX) |
+| `GET /api/snapshot` | one JSON document with a fresh `/proc` scan |
+| `GET /api/events` | `text/event-stream`, one JSON frame every 250 ms |
+| `POST /api/stress?mode=normal|burst|inversion` | `posix_spawn` of `pulse_stress` next to `pulsed` (or `/data/home/root/pulse_stress`) |
 
 Expected shape of the output (values come from the guest, not from this document):
 
@@ -282,11 +318,11 @@ None of these exist yet: **UNVERIFIED**.
 ```
 AGENTS.md      agent guardrails + locked QNX-Pulse architecture (section 8)
 include/       pulse_protocol.h - shared /dev/pulse wire format
-src/           pulsed.c, pulse_stress.c, hello_qnx.c
-scripts/       build + QEMU launch helpers (.sh and win/*.ps1 kept in sync)
+src/           pulsed.c (resmgr + /proc + HTTP/SSE), pulse_stress.c, hello_qnx.c
+scripts/       build + QEMU helpers (.sh and win/*.ps1 in sync) + Python build helpers
 cmake/         QNX toolchain files
 docs/          design notes and docs/evidence/
-web/           index.html, embedded at build time (Phase 2, not present yet)
+web/           index.html - cockpit, embedded into pulsed at build time
 ```
 
 ## License

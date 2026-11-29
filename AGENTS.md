@@ -10,10 +10,12 @@ how plausible it looks on a host.
 ## 1. Scope
 
 - The repository holds the environment scaffold (guardrails, compliance files, build and
-  QEMU helpers) plus the **QNX-Pulse Phase 1** implementation described in section 8.
-- **Phase 1 is the current scope:** shared protocol header, `/dev/pulse` resource manager,
-  `/proc` inspector, stress client, and the multi-binary `make` pipeline. Do not start
-  Phase 2 (embedded UI, HTTP/SSE on port 8000) until the maintainer asks for it.
+  QEMU helpers) plus the **QNX-Pulse Phase 1 + Phase 2** implementation described in
+  section 8.
+- **Scope now covers both phases:** shared protocol header, `/dev/pulse` resource manager,
+  `/proc` inspector, stress client, the multi-binary `make` pipeline, and the embedded
+  HTTP/SSE cockpit on port 8000 (`web/index.html` compiled into `pulsed`). The maintainer
+  asked for Phase 2 explicitly; `_PULSE_CODE_COIDDEATH` attribution is still outstanding.
 - `src/hello_qnx.c` is the toolchain smoke test and must keep working; keep it intact and
   in the payload. `scripts/` is shared tooling: change it minimally and keep every `.sh`
   file and its `scripts/win/*.ps1` counterpart consistent.
@@ -141,7 +143,8 @@ src/pulse_stress.c        SCHED_FIFO/SCHED_RR jitter and fault client
 src/hello_qnx.c           QNX 8.0 toolchain smoke test (kept intact)
 scripts/                  build / QEMU launch helpers     (.sh + win/*.ps1 pairs)
 cmake/                    QNX toolchain files
-web/                      index.html embedded at build time (Phase 2, absent)
+web/                      index.html cockpit, embedded at build time
+scripts/*.py              build-time helpers (UI -> C header, 0755 payload tar)
 docs/                     design notes + docs/evidence/
 ```
 
@@ -173,8 +176,8 @@ and nowhere else -- never duplicate a struct or a `devctl()` command constant.
 ### 8.2 Hard constraint: the UI is embedded, never fetched
 
 `web/index.html` is converted into a generated C header **at build time** (a `make` rule
-that emits e.g. `build/web_index_html.h` as a `const unsigned char[]`) and compiled into
-`pulsed`.
+that runs `scripts/gen_ui_asset.py` and emits `build/pulse_ui_asset.h` as a
+`const unsigned char[]` plus its length) and compiled into `pulsed`.
 
 Therefore:
 
@@ -192,7 +195,8 @@ Therefore:
 | Phase | Scope | State |
 | ----- | ----- | ----- |
 | 1 | Protocol header, `/dev/pulse` resmgr, `/proc` inspector, `pulse_stress`, multi-binary `make` and `make package` | code written; **not built or run on QNX yet** |
-| 2 | Generated `web_index_html.h`, HTTP + SSE on port 8000, `_PULSE_CODE_COIDDEATH` client-death attribution, live browser view | not started |
+| 2 | Generated `pulse_ui_asset.h`, HTTP + SSE on port 8000 (`/`, `/api/snapshot`, `/api/events`, `POST /api/stress`), `pulse_stress --mode normal|burst|inversion`, live browser view | code written; **not built or run on QNX yet** |
+| 2b | `_PULSE_CODE_COIDDEATH` client-death attribution | not implemented |
 
 Nothing in Phase 1 may be presented as working until its output is captured from a real
 QNX 8.0 run under `docs/evidence/`.

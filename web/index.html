@@ -1,0 +1,831 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>QNX-Pulse // Neutrino 8.0 Microkernel Inspector</title>
+<style>
+:root{
+  --bg:#05080b;
+  --panel:rgba(11,17,22,.86);
+  --line:#1b2833;
+  --line-soft:#131f28;
+  --text:#d8e7f0;
+  --muted:#7e97a8;
+  --dim:#4d6373;
+  --cyan:#2fe3c9;
+  --amber:#ffb648;
+  --rose:#ff4f7d;
+  --violet:#9d86ff;
+  --green:#59e08a;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0;color:var(--text);font:13px/1.5 var(--mono);
+  background:
+    radial-gradient(1000px 620px at 8% -12%,#0c2c2d 0%,transparent 62%),
+    radial-gradient(820px 520px at 102% -6%,#191033 0%,transparent 58%),
+    var(--bg);
+  -webkit-font-smoothing:antialiased;
+}
+.wrap{max-width:1460px;margin:0 auto;padding:20px 22px 34px}
+h1,h2,h3{margin:0;font-weight:600}
+a{color:var(--cyan)}
+
+/* ---------- header ---------- */
+.top{display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between;
+  padding-bottom:16px;border-bottom:1px solid var(--line)}
+.brand{display:flex;gap:14px;align-items:center;min-width:280px}
+.logo{position:relative;width:38px;height:38px;border:1px solid #23424a;border-radius:10px;
+  background:radial-gradient(circle at 30% 20%,rgba(47,227,201,.28),transparent 70%),#0a1417;
+  display:grid;place-items:center;flex:0 0 auto}
+.logo i{display:block;width:2px;height:16px;background:var(--cyan);box-shadow:0 0 10px var(--cyan);
+  animation:beat 1.15s ease-in-out infinite}
+.logo b{position:absolute;inset:0;display:grid;place-items:center;font-size:10px;color:var(--cyan);
+  letter-spacing:.14em;opacity:.35}
+@keyframes beat{0%,100%{transform:scaleY(.45);opacity:.5}
+  22%{transform:scaleY(1.15);opacity:1}44%{transform:scaleY(.6)}62%{transform:scaleY(.95)}}
+.brand h1{font-size:16px;letter-spacing:.02em}
+.brand h1 span{color:var(--dim)}
+.brand p{margin:3px 0 0;color:var(--muted);font-size:11px;letter-spacing:.06em;text-transform:uppercase}
+
+.statusbar{display:flex;gap:8px;align-items:stretch;flex-wrap:wrap}
+.pill,.stat{display:flex;align-items:center;gap:8px;padding:7px 11px;border:1px solid var(--line);
+  border-radius:8px;background:rgba(9,15,20,.7)}
+.pill .dot{width:7px;height:7px;border-radius:50%;background:var(--dim);box-shadow:0 0 0 0 transparent}
+.pill b{font-size:10px;letter-spacing:.14em;color:var(--muted)}
+.pill.live{border-color:#1d5a52;background:rgba(47,227,201,.08)}
+.pill.live .dot{background:var(--cyan);box-shadow:0 0 8px var(--cyan);animation:pulseDot 1.6s infinite}
+.pill.live b{color:var(--cyan)}
+.pill.poll{border-color:#5c4520;background:rgba(255,182,72,.08)}
+.pill.poll .dot{background:var(--amber);box-shadow:0 0 8px var(--amber)}
+.pill.poll b{color:var(--amber)}
+.pill.down{border-color:#5c1f31;background:rgba(255,79,125,.08)}
+.pill.down .dot{background:var(--rose)}
+.pill.down b{color:var(--rose)}
+@keyframes pulseDot{0%,100%{opacity:1}50%{opacity:.25}}
+.stat span{font-size:9.5px;letter-spacing:.14em;color:var(--dim)}
+.stat b{font-size:12px;font-variant-numeric:tabular-nums}
+.stat em{font-style:normal;font-size:10px;color:var(--dim)}
+
+/* ---------- cards ---------- */
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+  box-shadow:0 10px 30px rgba(0,0,0,.28)}
+.card h2{font-size:10px;letter-spacing:.16em;color:var(--dim);text-transform:uppercase;
+  padding:13px 15px 0}
+.kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin:16px 0 12px}
+.kpi{padding:14px 15px 13px;position:relative;overflow:hidden}
+.kpi::after{content:"";position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--cyan);opacity:.55}
+.kpi.amber::after{background:var(--amber)}
+.kpi.rose::after{background:var(--rose)}
+.kpi.violet::after{background:var(--violet)}
+.kpi h3{font-size:9.5px;letter-spacing:.15em;color:var(--dim);text-transform:uppercase}
+.big{font-size:26px;line-height:1.15;margin-top:8px;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.big small{font-size:12px;color:var(--muted);margin-left:4px;letter-spacing:0}
+.sub{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px;font-size:10px;color:var(--muted)}
+.chip{border:1px solid var(--line);border-radius:5px;padding:1px 6px;color:var(--muted)}
+.chip b{color:var(--text);font-weight:600}
+.chip.fifo{border-color:#1d5a52;color:var(--cyan)}
+.chip.rr{border-color:#3b3266;color:var(--violet)}
+.chip.other{border-color:#37454f}
+.chip.miss{border-color:#5c1f31;color:var(--rose)}
+.chip.inv{border-color:#5c4520;color:var(--amber)}
+
+/* ---------- chart ---------- */
+.chart-card{margin-bottom:12px}
+.chart-head{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:0 15px}
+.chart-head h2{padding:13px 0 0}
+.legend{display:flex;gap:14px;font-size:10px;color:var(--muted);padding-top:6px;flex-wrap:wrap}
+.legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;vertical-align:1px}
+.canvas-box{position:relative;height:268px;padding:10px 12px 6px}
+#timeline{display:block;width:100%;height:100%}
+.chart-foot{display:flex;justify-content:space-between;gap:12px;padding:0 15px 12px;
+  font-size:10px;color:var(--dim);flex-wrap:wrap}
+
+/* ---------- grid ---------- */
+.grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:12px}
+.table-card{min-height:320px}
+.table-meta{padding:6px 15px 10px;font-size:10px;color:var(--dim);display:flex;gap:12px;flex-wrap:wrap}
+table{width:100%;border-collapse:collapse;font-size:11.5px}
+thead th{text-align:left;font-size:9px;letter-spacing:.13em;color:var(--dim);font-weight:600;
+  text-transform:uppercase;padding:7px 15px;border-top:1px solid var(--line);
+  border-bottom:1px solid var(--line-soft);background:rgba(7,12,16,.5);position:sticky;top:0}
+tbody td{padding:6px 15px;border-bottom:1px solid var(--line-soft);font-variant-numeric:tabular-nums}
+tbody tr:hover{background:rgba(47,227,201,.045)}
+td.name{max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+td.name b{font-weight:600}
+td.name span{color:var(--dim);margin-left:7px;font-size:10px}
+.num{text-align:right}
+.prio{display:flex;align-items:center;gap:7px}
+.bar{flex:1;height:4px;border-radius:2px;background:#182631;overflow:hidden;min-width:38px}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,#1f8f81,var(--cyan))}
+.bar i.low{background:linear-gradient(90deg,#2a3a45,#4d6373)}
+.policy{font-size:9.5px;letter-spacing:.1em;padding:2px 6px;border-radius:4px;border:1px solid var(--line)}
+.policy.fifo{color:var(--cyan);border-color:#1d5a52;background:rgba(47,227,201,.07)}
+.policy.rr{color:var(--violet);border-color:#3b3266;background:rgba(157,134,255,.07)}
+.policy.other{color:var(--muted)}
+.empty{padding:26px 15px;color:var(--dim);font-size:11.5px}
+.scroll{max-height:352px;overflow:auto}
+
+/* ---------- diagnostics ---------- */
+.diag{display:flex;flex-direction:column;gap:9px;padding:10px 15px 15px}
+.diag-item{border:1px solid var(--line);border-left:3px solid var(--dim);border-radius:8px;
+  padding:9px 11px;background:rgba(8,14,18,.6)}
+.diag-item.ok{border-left-color:var(--green)}
+.diag-item.note{border-left-color:var(--violet)}
+.diag-item.warn{border-left-color:var(--amber)}
+.diag-item.bad{border-left-color:var(--rose)}
+.diag-top{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.diag-top strong{font-size:11px;letter-spacing:.05em}
+.diag-top em{font-style:normal;font-size:9px;letter-spacing:.14em;color:var(--dim)}
+.diag-item p{margin:5px 0 0;font-size:11px;color:var(--muted)}
+.diag-item p.fix{margin-top:6px;padding-top:6px;border-top:1px dashed var(--line-soft);color:#9fb6c5}
+.diag-item p.fix::before{content:"→ ";color:var(--cyan)}
+
+/* ---------- controls ---------- */
+.controls{margin-top:12px;display:flex;flex-wrap:wrap;gap:14px;align-items:center;
+  justify-content:space-between;padding:14px 15px}
+.controls .lead{min-width:230px}
+.controls .lead h2{padding:0}
+.controls .lead p{margin:4px 0 0;font-size:10.5px;color:var(--dim)}
+.buttons{display:flex;gap:9px;flex-wrap:wrap}
+button{font:600 11px/1 var(--mono);letter-spacing:.08em;text-transform:uppercase;
+  padding:11px 15px;border-radius:8px;border:1px solid var(--line);cursor:pointer;
+  background:rgba(14,23,29,.9);color:var(--text);transition:border-color .15s,background .15s,transform .06s}
+button:hover{border-color:#2c6b64;background:rgba(47,227,201,.09)}
+button:active{transform:translateY(1px)}
+button[disabled]{opacity:.45;cursor:progress}
+button.primary{border-color:#1f6b62;background:rgba(47,227,201,.12);color:var(--cyan)}
+button.warn{border-color:#5c4520;background:rgba(255,182,72,.08);color:var(--amber)}
+button.danger{border-color:#5c1f31;background:rgba(255,79,125,.08);color:var(--rose)}
+.action{margin-left:auto;font-size:10.5px;color:var(--dim);min-height:16px}
+.action.ok{color:var(--cyan)}
+.action.err{color:var(--rose)}
+
+footer{margin-top:16px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  font-size:10px;color:var(--dim);border-top:1px solid var(--line);padding-top:12px}
+
+@media (max-width:1180px){
+  .kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .grid{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:700px){
+  .wrap{padding:14px}
+  .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .big{font-size:22px}
+  .statusbar{width:100%}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <div class="brand">
+      <div class="logo"><i></i><b>8.0</b></div>
+      <div>
+        <h1>QNX-Pulse <span>//</span> Neutrino 8.0 Microkernel Inspector</h1>
+        <p>live /dev/pulse ipc telemetry &middot; real-time cockpit</p>
+      </div>
+    </div>
+    <div class="statusbar">
+      <div class="pill down" id="link-pill"><span class="dot"></span><b id="link-label">CONNECTING</b></div>
+      <div class="stat"><span>CLOCK</span><b id="k-clock">&mdash;</b></div>
+      <div class="stat"><span>UPTIME</span><b id="k-uptime">&mdash;</b></div>
+      <div class="stat"><span>IPC EVENTS</span><b id="k-events">0</b><em id="k-events-rate">idle</em></div>
+    </div>
+  </header>
+
+  <section class="kpis">
+    <article class="card kpi">
+      <h3>Processes &amp; Threads</h3>
+      <div class="big"><span id="kpi-threads">&mdash;</span><small>threads</small></div>
+      <div class="sub">
+        <span class="chip"><b id="kpi-procs">0</b> procs</span>
+        <span class="chip fifo"><b id="kpi-fifo">0</b> fifo</span>
+        <span class="chip rr"><b id="kpi-rr">0</b> rr</span>
+        <span class="chip other"><b id="kpi-other">0</b> other</span>
+      </div>
+    </article>
+
+    <article class="card kpi">
+      <h3>Mean Wake-up Jitter</h3>
+      <div class="big"><span id="kpi-mean">&mdash;</span></div>
+      <div class="sub">
+        <span class="chip">min <b id="kpi-min">&mdash;</b></span>
+        <span class="chip">max <b id="kpi-max">&mdash;</b></span>
+        <span class="chip"><b id="kpi-samples">0</b> samples</span>
+      </div>
+    </article>
+
+    <article class="card kpi rose">
+      <h3>Deadline Misses</h3>
+      <div class="big"><span id="kpi-miss">0</span></div>
+      <div class="sub"><span class="chip miss">jitter &gt; requested period</span></div>
+    </article>
+
+    <article class="card kpi amber">
+      <h3>Priority Inversions</h3>
+      <div class="big"><span id="kpi-inv">0</span></div>
+      <div class="sub"><span class="chip inv">high blocked by medium</span></div>
+    </article>
+
+    <article class="card kpi violet">
+      <h3>Telemetry Breakdown</h3>
+      <div class="big"><span id="kpi-total">0</span><small>events</small></div>
+      <div class="sub">
+        <span class="chip">hb <b id="kpi-hb">0</b></span>
+        <span class="chip">ipc <b id="kpi-ipc">0</b></span>
+        <span class="chip">exit <b id="kpi-exit">0</b></span>
+        <span class="chip"><b id="kpi-clients">0</b> clients</span>
+      </div>
+    </article>
+  </section>
+
+  <section class="card chart-card">
+    <div class="chart-head">
+      <h2>Jitter &amp; Latency Timeline &middot; last 30 s</h2>
+      <div class="legend">
+        <span><i style="background:#2fe3c9"></i>ipc_latency</span>
+        <span><i style="background:#ff4f7d"></i>deadline_miss</span>
+        <span><i style="background:#ffb648"></i>prio_inversion</span>
+      </div>
+    </div>
+    <div class="canvas-box"><canvas id="timeline"></canvas></div>
+    <div class="chart-foot">
+      <span id="chart-note">waiting for the first /dev/pulse sample</span>
+      <span>latency per recorded event &middot; ClockCycles &rarr; nanoseconds</span>
+    </div>
+  </section>
+
+  <section class="grid">
+    <article class="card table-card">
+      <h2>QNX Thread Priority Table</h2>
+      <div class="table-meta">
+        <span>source <b>/proc</b> &middot; DCMD_PROC_INFO + DCMD_PROC_TIDSTATUS</span>
+        <span id="table-note">top threads by real priority</span>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Process / thread</th>
+              <th class="num">PID/TID</th>
+              <th style="width:118px">Priority</th>
+              <th>Policy</th>
+              <th class="num">State</th>
+            </tr>
+          </thead>
+          <tbody id="rows">
+            <tr><td colspan="5" class="empty">no /proc census yet</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+
+    <article class="card">
+      <h2>Real-Time Diagnostics</h2>
+      <div class="diag" id="diag"></div>
+    </article>
+  </section>
+
+  <section class="card controls">
+    <div class="lead">
+      <h2>Fault &amp; Workload Injection</h2>
+      <p>spawns /data/home/root/pulse_stress inside the guest &rarr; real SCHED_FIFO events on /dev/pulse</p>
+    </div>
+    <div class="buttons">
+      <button id="btn-jitter" class="primary" data-mode="normal">Run 1 kHz jitter test</button>
+      <button id="btn-burst" class="warn" data-mode="burst">Trigger burst load</button>
+      <button id="btn-inversion" class="danger" data-mode="inversion">Simulate priority inversion</button>
+    </div>
+    <div class="action" id="action"></div>
+  </section>
+
+  <footer>
+    <span>pulsed &middot; /dev/pulse &middot; protocol v1 &middot; UI served from the daemon's own memory</span>
+    <span id="foot-state">last update &mdash;</span>
+  </footer>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var MONO = 'ui-monospace, Menlo, Consolas, monospace';
+  var MAX_POINTS = 240;     /* events kept on the chart */
+  var WINDOW_MS = 30000;    /* chart time window */
+  var MAX_TABLE = 12;
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  var ui = {
+    snap: null,
+    samples: [],            /* { t, ns, type } */
+    lastSeq: -1,
+    live: false,
+    lastTotal: null,
+    lastTotalAt: 0,
+    rate: 0,
+    es: null,
+    pollTimer: 0,
+    chart: { canvas: null, ctx: null, w: 0, h: 0, dpr: 1 }
+  };
+
+  /* ---------- formatting ---------- */
+  function num(v) {
+    if (v === null || v === undefined) { return '\u2014'; }
+    return Number(v).toLocaleString('en-US');
+  }
+  function hz(v) {
+    if (!v) { return '\u2014'; }
+    if (v >= 1e9) { return (v / 1e9).toFixed(3).replace(/0+$/, '').replace(/\.$/, '') + ' GHz'; }
+    if (v >= 1e6) { return (v / 1e6).toFixed(1) + ' MHz'; }
+    if (v >= 1e3) { return (v / 1e3).toFixed(1) + ' kHz'; }
+    return v + ' Hz';
+  }
+  function nsLabel(v) {
+    if (v === null || v === undefined) { return '\u2014'; }
+    v = Number(v);
+    if (v < 1000) { return v + ' ns'; }
+    if (v < 1e6) { return (v / 1e3).toFixed(v < 1e4 ? 2 : 1) + ' \u00b5s'; }
+    if (v < 1e9) { return (v / 1e6).toFixed(2) + ' ms'; }
+    return (v / 1e9).toFixed(2) + ' s';
+  }
+  function duration(ns) {
+    if (!ns) { return '0s'; }
+    var s = Math.floor(ns / 1e9);
+    var h = Math.floor(s / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var sec = s % 60;
+    if (h > 0) { return h + 'h ' + pad(m) + 'm'; }
+    if (m > 0) { return m + 'm ' + pad(sec) + 's'; }
+    return sec + 's';
+  }
+  function pad(v) { return (v < 10 ? '0' : '') + v; }
+
+  /* ---------- connection state ---------- */
+  function setLink(mode, label) {
+    var pill = $('link-pill');
+    pill.className = 'pill ' + mode;
+    $('link-label').textContent = label;
+  }
+
+  function connect() {
+    if (window.EventSource) {
+      try {
+        ui.es = new EventSource('/api/events');
+        ui.es.onopen = function () {
+          ui.live = true;
+          stopPolling();
+          setLink('live', 'SSE LIVE');
+        };
+        ui.es.onmessage = function (evt) {
+          var data;
+          try { data = JSON.parse(evt.data); } catch (err) { return; }
+          apply(data);
+        };
+        ui.es.onerror = function () {
+          ui.live = false;
+          if (ui.es) { ui.es.close(); ui.es = null; }
+          setLink('poll', 'POLLING');
+          startPolling();
+        };
+        return;
+      } catch (err) { /* fall through to polling */ }
+    }
+    setLink('poll', 'POLLING');
+    startPolling();
+  }
+
+  function startPolling() {
+    if (ui.pollTimer) { return; }
+    var once = function () {
+      fetch('/api/snapshot', { cache: 'no-store' })
+        .then(function (res) { return res.json(); })
+        .then(function (data) {
+          setLink(ui.live ? 'live' : 'poll', ui.live ? 'SSE LIVE' : 'POLLING');
+          apply(data);
+        })
+        .catch(function () { setLink('down', 'LINK DOWN'); });
+    };
+    once();
+    ui.pollTimer = setInterval(once, 1200);
+  }
+
+  function stopPolling() {
+    if (ui.pollTimer) { clearInterval(ui.pollTimer); ui.pollTimer = 0; }
+  }
+
+  /* ---------- snapshot handling ---------- */
+  function apply(snap) {
+    if (!snap || typeof snap !== 'object') { return; }
+    ui.snap = snap;
+
+    var now = Date.now();
+    if (ui.lastTotal !== null && now > ui.lastTotalAt) {
+      ui.rate = Math.max(0, (snap.events_total - ui.lastTotal) / ((now - ui.lastTotalAt) / 1000));
+    }
+    ui.lastTotal = snap.events_total || 0;
+    ui.lastTotalAt = now;
+
+    collectSamples(snap, now);
+    renderHeader(snap);
+    renderKpis(snap);
+    renderTable(snap);
+    renderDiagnostics(snap);
+    $('foot-state').textContent = 'last update ' + new Date().toLocaleTimeString();
+  }
+
+  function collectSamples(snap, now) {
+    var recent = Array.isArray(snap.recent) ? snap.recent : [];
+    recent.sort(function (a, b) { return (a.seq || 0) - (b.seq || 0); });
+    for (var i = 0; i < recent.length; i++) {
+      var ev = recent[i];
+      var seq = Number(ev.seq || 0);
+      if (seq <= ui.lastSeq) { continue; }
+      ui.lastSeq = seq;
+      if (!ev.latency_ns) { continue; }
+      ui.samples.push({ t: now, ns: Number(ev.latency_ns), type: ev.type || 'ipc_latency' });
+    }
+    if (ui.samples.length > MAX_POINTS) {
+      ui.samples.splice(0, ui.samples.length - MAX_POINTS);
+    }
+  }
+
+  function renderHeader(snap) {
+    $('k-clock').textContent = hz(snap.clock_hz);
+    $('k-uptime').textContent = duration(snap.uptime_ns);
+    $('k-events').textContent = num(snap.events_total);
+    $('k-events-rate').textContent = ui.rate >= 0.05 ? ui.rate.toFixed(1) + '/s' : 'idle';
+  }
+
+  function renderKpis(snap) {
+    var p = snap.proc || {};
+    var lat = snap.latency || {};
+    var ev = snap.events || {};
+
+    $('kpi-threads').textContent = num(p.threads);
+    $('kpi-procs').textContent = num(p.processes);
+    $('kpi-fifo').textContent = num(p.fifo);
+    $('kpi-rr').textContent = num(p.rr);
+    $('kpi-other').textContent = num(p.other);
+
+    $('kpi-mean').textContent = lat.samples ? nsLabel(lat.mean_ns) : '\u2014';
+    $('kpi-min').textContent = lat.samples ? nsLabel(lat.min_ns) : '\u2014';
+    $('kpi-max').textContent = lat.samples ? nsLabel(lat.max_ns) : '\u2014';
+    $('kpi-samples').textContent = num(lat.samples);
+
+    $('kpi-miss').textContent = num(ev.deadline_miss);
+    $('kpi-inv').textContent = num(ev.prio_inversion);
+    $('kpi-total').textContent = num(snap.events_total);
+    $('kpi-hb').textContent = num(ev.heartbeat);
+    $('kpi-ipc').textContent = num(ev.ipc_latency);
+    $('kpi-exit').textContent = num(ev.client_exit);
+    $('kpi-clients').textContent = num(snap.clients);
+  }
+
+  function policyClass(name) {
+    if (name === 'fifo') { return 'fifo'; }
+    if (name === 'rr') { return 'rr'; }
+    return 'other';
+  }
+
+  function renderTable(snap) {
+    var rows = Array.isArray(snap.top) ? snap.top.slice(0, MAX_TABLE) : [];
+    var body = $('rows');
+    if (!rows.length) {
+      body.innerHTML = '<tr><td colspan="5" class="empty">the /proc walk returned no thread rows</td></tr>';
+      $('table-note').textContent = 'top threads by real priority';
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var prio = Number(r.real_priority || 0);
+      var width = Math.max(4, Math.min(100, Math.round((prio / 63) * 100)));
+      var cls = prio >= 10 ? '' : ' class="low"';
+      html += '<tr>' +
+        '<td class="name"><b>' + escapeHtml(r.name || '?') + '</b><span>tid ' + num(r.tid) + '</span></td>' +
+        '<td class="num">' + num(r.pid) + '/' + num(r.tid) + '</td>' +
+        '<td><div class="prio"><span>' + prio + '</span>' +
+          '<span class="bar"><i' + cls + ' style="width:' + width + '%"></i></span></div></td>' +
+        '<td><span class="policy ' + policyClass(r.policy) + '">' +
+          String(r.policy || 'other').toUpperCase() + '</span></td>' +
+        '<td class="num">0x' + hex2(Number(r.state || 0)) + '</td>' +
+        '</tr>';
+    }
+    body.innerHTML = html;
+    $('table-note').textContent = rows.length + ' of ' + num(snap.proc && snap.proc.threads) +
+      ' threads \u00b7 state is the raw procfs_status.state bitmask';
+  }
+
+  function hex2(v) {
+    var s = (v & 0xff).toString(16);
+    return s.length < 2 ? '0' + s : s;
+  }
+
+  function escapeHtml(text) {
+    return String(text).replace(/[&<>"']/g, function (ch) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+    });
+  }
+
+  /* ---------- diagnostics ---------- */
+  function renderDiagnostics(snap) {
+    var ev = snap.events || {};
+    var lat = snap.latency || {};
+    var p = snap.proc || {};
+    var items = [];
+
+    if (!snap.events_total) {
+      items.push({
+        level: 'note', tag: 'IDLE', sev: 'WAITING',
+        body: 'The resource manager is attached at /dev/pulse but no client has submitted a record yet, ' +
+              'so there is no scheduling data to diagnose.',
+        fix: 'Run a workload with one of the buttons below; pulse_stress emits heartbeat, ipc_latency, ' +
+             'deadline_miss and client_exit records.'
+      });
+    }
+
+    if (ev.deadline_miss > 0) {
+      items.push({
+        level: 'bad', tag: 'DEADLINE', sev: num(ev.deadline_miss) + ' MISS',
+        body: 'A real-time wake-up arrived later than the period it asked for. This is the symptom that ' +
+              'breaks control loops: the work is still correct, but it happens after the deadline.',
+        fix: 'Raise the thread above every non-RT thread (pthread_attr_setschedparam + PTHREAD_EXPLICIT_SCHED ' +
+             'with SCHED_FIFO), keep it below the interrupt threads (~60+), and remove blocking MsgSend or ' +
+             'resmgr calls from the measured loop.'
+      });
+    }
+
+    if (ev.prio_inversion > 0) {
+      items.push({
+        level: 'warn', tag: 'INVERSION', sev: num(ev.prio_inversion) + ' EVENT',
+        body: 'A high-priority thread waited on a mutex held by a low-priority thread while a ' +
+              'medium-priority thread kept the CPU. Without inheritance the high-priority deadline is ' +
+              'decided by the medium thread.',
+        fix: 'Create the shared mutex with pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT) so ' +
+             'the holder inherits the waiter priority, and audit any mutex shared across priorities.'
+      });
+    }
+
+    if (lat.samples && Number(lat.max_ns) >= 1000000) {
+      items.push({
+        level: 'warn', tag: 'JITTER', sev: 'MAX ' + nsLabel(lat.max_ns),
+        body: 'Peak wake-up jitter is at or above one millisecond. QNX can hold far tighter, so something ' +
+              'else owns the CPU or the timer when the deadline expires.',
+        fix: 'Check for long interrupt handlers, cache/SMM stalls on the host, and other SCHED_FIFO threads ' +
+             'at or above this priority. Confirm with: pidin -F "%a %b %N %h %J" and on -T.'
+      });
+    } else if (lat.samples && Number(lat.max_ns) >= 250000) {
+      items.push({
+        level: 'note', tag: 'JITTER', sev: 'MAX ' + nsLabel(lat.max_ns),
+        body: 'Wake-up jitter is a few hundred microseconds. That is normal for a QEMU guest, where the ' +
+              'host scheduler and TSC emulation add noise that a bare-metal target would not show.',
+        fix: 'Measure again on real hardware before treating this as a kernel scheduling problem.'
+      });
+    }
+
+    if (p.processes && (Number(p.fifo) + Number(p.rr)) === 0) {
+      items.push({
+        level: 'note', tag: 'SCHEDULING', sev: 'NO RT THREAD',
+        body: 'Every thread in the /proc census is SCHED_OTHER. Nothing on this system is running with ' +
+              'real-time scheduling, so no deadline can be guaranteed yet.',
+        fix: 'Start the payload with on -T or set SCHED_FIFO explicitly; pulsed and pulse_stress both request ' +
+             'PTHREAD_EXPLICIT_SCHED so the policy is not inherited silently.'
+      });
+    }
+
+    if (lat.samples && !items.length) {
+      items.push({
+        level: 'ok', tag: 'NOMINAL', sev: 'ALL CLEAR',
+        body: 'No deadline misses and no priority inversions recorded, and the worst wake-up latency is ' +
+              'under 250 \u00b5s across ' + num(lat.samples) + ' samples.',
+        fix: 'Keep the injection controls handy: a burst load is the quickest way to prove the diagnosis ' +
+             'path still fires.'
+      });
+    }
+
+    if (!items.length) {
+      items.push({
+        level: 'note', tag: 'COLLECTING', sev: 'NO SAMPLE',
+        body: 'Telemetry records have arrived but none carried a latency value yet.',
+        fix: 'Run the 1 kHz jitter test; ipc_latency and deadline_miss records carry nanosecond latency.'
+      });
+    }
+
+    var html = '';
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      html += '<div class="diag-item ' + it.level + '">' +
+        '<div class="diag-top"><strong>' + it.tag + '</strong><em>' + it.sev + '</em></div>' +
+        '<p>' + it.body + '</p>' +
+        '<p class="fix">' + it.fix + '</p>' +
+        '</div>';
+    }
+    $('diag').innerHTML = html;
+  }
+
+  /* ---------- chart ---------- */
+  function resizeChart() {
+    var c = ui.chart.canvas;
+    if (!c) { return; }
+    var rect = c.getBoundingClientRect();
+    ui.chart.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    ui.chart.w = Math.max(320, Math.round(rect.width));
+    ui.chart.h = Math.max(180, Math.round(rect.height || 260));
+    c.width = Math.round(ui.chart.w * ui.chart.dpr);
+    c.height = Math.round(ui.chart.h * ui.chart.dpr);
+    ui.chart.ctx = c.getContext('2d');
+  }
+
+  function drawChart() {
+    var ctx = ui.chart.ctx;
+    if (!ctx) { return; }
+    var W = ui.chart.w;
+    var H = ui.chart.h;
+    var padL = 66, padR = 16, padT = 14, padB = 24;
+    var plotW = Math.max(40, W - padL - padR);
+    var plotH = Math.max(40, H - padT - padB);
+    var now = Date.now();
+    var start = now - WINDOW_MS;
+
+    ctx.setTransform(ui.chart.dpr, 0, 0, ui.chart.dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    ctx.fillStyle = 'rgba(8,15,20,0.72)';
+    ctx.fillRect(padL, padT, plotW, plotH);
+    ctx.strokeStyle = 'rgba(27,40,51,0.9)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padL + 0.5, padT + 0.5, plotW - 1, plotH - 1);
+
+    var peak = 1000;
+    for (var i = 0; i < ui.samples.length; i++) {
+      if (ui.samples[i].ns > peak) { peak = ui.samples[i].ns; }
+    }
+    var top = peak * 1.2;
+
+    var yAt = function (v) { return padT + plotH - (Math.min(v, top) / top) * plotH; };
+    var xAt = function (t) { return padL + plotW * ((t - start) / WINDOW_MS); };
+
+    ctx.font = '10px ' + MONO;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (var g = 0; g <= 4; g++) {
+      var value = top * (g / 4);
+      var y = yAt(value);
+      ctx.strokeStyle = g === 0 ? 'rgba(27,40,51,1)' : 'rgba(27,40,51,0.5)';
+      ctx.beginPath();
+      ctx.moveTo(padL, y + 0.5);
+      ctx.lineTo(padL + plotW, y + 0.5);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(126,151,168,0.85)';
+      ctx.fillText(nsLabel(Math.round(value)), padL - 8, y);
+    }
+
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = 'rgba(77,99,115,0.95)';
+    ctx.textAlign = 'left';
+    ctx.fillText('-30s', padL, H - 7);
+    ctx.textAlign = 'center';
+    ctx.fillText('-15s', padL + plotW / 2, H - 7);
+    ctx.textAlign = 'right';
+    ctx.fillText('now', padL + plotW, H - 7);
+
+    var visible = [];
+    for (var k = 0; k < ui.samples.length; k++) {
+      if (ui.samples[k].t >= start) { visible.push(ui.samples[k]); }
+    }
+
+    if (!visible.length) {
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(126,151,168,0.55)';
+      ctx.font = '12px ' + MONO;
+      ctx.fillText('awaiting /dev/pulse telemetry', padL + plotW / 2, padT + plotH / 2 - 6);
+      ctx.font = '10px ' + MONO;
+      ctx.fillText('run a workload from the controls below', padL + plotW / 2, padT + plotH / 2 + 12);
+      $('chart-note').textContent = 'no latency samples in the current window';
+      return;
+    }
+
+    var colors = { ipc_latency: '#2fe3c9', deadline_miss: '#ff4f7d', prio_inversion: '#ffb648' };
+
+    ctx.beginPath();
+    for (var m = 0; m < visible.length; m++) {
+      var px = xAt(visible[m].t);
+      var py = yAt(visible[m].ns);
+      if (m === 0) { ctx.moveTo(px, py); } else { ctx.lineTo(px, py); }
+    }
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = 'rgba(47,227,201,0.55)';
+    ctx.shadowColor = 'rgba(47,227,201,0.45)';
+    ctx.shadowBlur = 8;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    for (var n = 0; n < visible.length; n++) {
+      var s = visible[n];
+      var cx = xAt(s.t);
+      var cy = yAt(s.ns);
+      var isWorst = s.type === 'deadline_miss';
+      var isInv = s.type === 'prio_inversion';
+      ctx.beginPath();
+      ctx.arc(cx, cy, isWorst || isInv ? 3.2 : 2.1, 0, Math.PI * 2);
+      ctx.fillStyle = colors[s.type] || '#2fe3c9';
+      ctx.fill();
+      if (isWorst || isInv) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, 6.5, 0, Math.PI * 2);
+        ctx.strokeStyle = isWorst ? 'rgba(255,79,125,0.45)' : 'rgba(255,182,72,0.45)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    }
+
+    var last = visible[visible.length - 1];
+    if (last) {
+      ctx.beginPath();
+      ctx.arc(xAt(last.t), yAt(last.ns), 4.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#eafffb';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(xAt(last.t), yAt(last.ns), 8.5, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(47,227,201,0.55)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    $('chart-note').textContent = visible.length + ' sample(s) in window \u00b7 peak ' +
+      nsLabel(peak) + ' \u00b7 latest ' + nsLabel(last ? last.ns : 0);
+  }
+
+  function frame() {
+    drawChart();
+    requestAnimationFrame(frame);
+  }
+
+  /* ---------- injection controls ---------- */
+  function setAction(text, ok) {
+    var el = $('action');
+    el.textContent = text;
+    el.className = 'action' + (ok === undefined ? '' : (ok ? ' ok' : ' err'));
+  }
+
+  function trigger(button) {
+    var mode = button.getAttribute('data-mode');
+    var label = button.textContent;
+    button.disabled = true;
+    button.textContent = 'SPAWNING\u2026';
+    setAction('POST /api/stress?mode=' + mode + ' \u2014 waiting for the daemon\u2026');
+
+    fetch('/api/stress?mode=' + encodeURIComponent(mode), { method: 'POST', cache: 'no-store' })
+      .then(function (res) { return res.json(); })
+      .then(function (data) {
+        if (data && data.started) {
+          setAction('pulse_stress ' + data.mode + ' started \u00b7 pid ' + data.pid +
+                    ' \u00b7 events will appear on /dev/pulse', true);
+        } else {
+          setAction('spawn failed: ' + ((data && data.error) || 'unknown error'), false);
+        }
+      })
+      .catch(function (err) {
+        setAction('request failed: ' + err.message, false);
+      })
+      .then(function () {
+        button.disabled = false;
+        button.textContent = label;
+      });
+  }
+
+  /* ---------- boot ---------- */
+  function boot() {
+    ui.chart.canvas = $('timeline');
+    resizeChart();
+    window.addEventListener('resize', resizeChart);
+    requestAnimationFrame(frame);
+
+    var buttons = document.querySelectorAll('button[data-mode]');
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].addEventListener('click', (function (btn) {
+        return function () { trigger(btn); };
+      })(buttons[i]));
+    }
+
+    renderDiagnostics({ events: {}, latency: {}, proc: {}, events_total: 0, top: [] });
+    connect();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();
+</script>
+</body>
+</html>

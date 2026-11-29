@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# Minimal GNU Make build for the QNX 8.0 smoke test.
+# Minimal GNU Make build for QNX-Pulse (QNX SDP 8.0, x86_64).
 #
 # Linux / macOS / WSL (sh):
 #   source scripts/verify-env.sh     # exports QNX_HOST / QNX_TARGET / PATH
@@ -14,6 +14,15 @@
 #   make                             # from cmd.exe or Git Bash, both work
 #
 # Override the variant with:  make QNX_ARCH=gcc_ntoaarch64
+#
+# BUILD-TIME HELPERS (Python 3)
+#   Two helpers run at build time, never on the target:
+#     scripts/gen_ui_asset.py     web/index.html -> build/pulse_ui_asset.h
+#     scripts/package_payload.py  build/payload.tar with explicit 0755 modes
+#   The default interpreter is python3 under a POSIX shell and `py` under
+#   cmd.exe. Override it with:  make PYTHON=/path/to/python3
+#   `make package` falls back to a plain `tar -cf` (with a warning) if the
+#   interpreter is missing, so packaging still succeeds on a Python-less host.
 #
 # WHICH SHELL RUNS THE RECIPES
 # GNU make on Windows runs sh.exe when it finds one in PATH (Git for Windows
@@ -37,6 +46,14 @@ APP_SRC    ?= src/pulsed.c
 STRESS_SRC ?= src/pulse_stress.c
 PROTOCOL   ?= include/pulse_protocol.h
 
+# The cockpit UI is embedded, never fetched: web/index.html is converted into a
+# generated C header before pulsed is compiled (AGENTS.md 8.2). The header is
+# build output, so it lives under build/ and is never committed.
+UI_HTML    ?= web/index.html
+UI_HEADER  ?= $(BUILD_DIR)/pulse_ui_asset.h
+GEN_UI     ?= scripts/gen_ui_asset.py
+PACKAGER   ?= scripts/package_payload.py
+
 # Everything `make` builds and `make package` ships to the guest.
 BINARIES := $(TARGET) $(APP) $(STRESS)
 
@@ -52,6 +69,9 @@ CFLAGS   ?= -V$(QNX_ARCH) -g -O2 -Wall -Wextra -D_QNX_SOURCE
 LDFLAGS  ?=
 OBJDUMP  ?= ntox86_64-objdump
 
+# pulsed serves the cockpit over BSD sockets; QNX keeps those in libsocket.
+LDFLAGS_PULSED ?= -lsocket
+
 # --- which shell will run the recipes ---------------------------------------
 # /bin/sh, bash, dash, zsh, and Git for Windows' C:/.../usr/bin/sh.exe all end
 # in something containing "sh"; cmd.exe does not.
@@ -59,6 +79,14 @@ ifneq (,$(findstring sh,$(notdir $(SHELL))))
 POSIX_SH := 1
 else
 POSIX_SH := 0
+endif
+
+# Python 3 for the two build-time helpers. Overridable (`make PYTHON=...`); the
+# name differs per shell because Windows ships the `py` launcher, not python3.
+ifeq ($(POSIX_SH),1)
+PYTHON ?= python3
+else
+PYTHON ?= py
 endif
 
 # --- QNX environment gate (pure make syntax, no shell) ----------------------
@@ -101,6 +129,7 @@ check-env:
 	$(info QNX_HOST   = $(QNX_HOST))
 	$(info QNX_TARGET = $(QNX_TARGET))
 	$(info CC         = $(CC))
+	$(info PYTHON     = $(PYTHON))
 	@$(CHECK_TOOL)
 
 $(TARGET): $(SRC) | $(BUILD_DIR)
@@ -108,10 +137,16 @@ $(TARGET): $(SRC) | $(BUILD_DIR)
 	@echo built: $@
 	@$(SHOW_BINARY)
 
-# QNX-Pulse binaries. Both include the shared protocol header, so touching it
-# rebuilds them; neither needs anything beyond libc on QNX.
-$(APP): $(APP_SRC) $(PROTOCOL) | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# Embed the cockpit UI before pulsed is compiled. Regenerated whenever the HTML
+# or the generator changes; skipped if the bytes would be identical.
+$(UI_HEADER): $(UI_HTML) $(GEN_UI) | $(BUILD_DIR)
+	@$(PYTHON) "$(GEN_UI)" --input "$(UI_HTML)" --output "$(UI_HEADER)"
+
+# QNX-Pulse daemon: /dev/pulse resmgr + /proc inspector + embedded HTTP/SSE
+# cockpit. -I$(BUILD_DIR) picks up the generated pulse_ui_asset.h; -lsocket is
+# required for the QNX BSD socket calls in the HTTP thread.
+$(APP): $(APP_SRC) $(PROTOCOL) $(UI_HEADER) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) -I"$(BUILD_DIR)" $(CFLAGS) $< -o $@ $(LDFLAGS) $(LDFLAGS_PULSED)
 	@echo built: $@
 
 $(STRESS): $(STRESS_SRC) $(PROTOCOL) | $(BUILD_DIR)
@@ -122,13 +157,33 @@ $(BUILD_DIR):
 	@$(MKDIR_BUILD)
 
 # Package the binaries as a tar so run-qemu.sh / run-qemu.ps1 can attach it as
-# a second raw IDE disk (/dev/hd1 in the guest). tar.exe ships in System32 on
-# Windows 10/11, so this single recipe is valid under /usr/bin/sh and cmd.exe
-# alike - no shell-specific fragment needed. The archive holds bare file names,
-# so the guest can untar it straight into /data/home/root.
+# a second raw IDE disk (/dev/hd1 in the guest). The archive holds bare file
+# names, so the guest can untar it straight into /data/home/root.
+#
+# Modes matter: `tar -cf` records whatever the host filesystem reports, and on
+# Windows the cross-compiled binaries are not executable files at all, so a
+# plain archive extracts as 0644 and the guest needs `chmod +x`. The Python
+# helper writes every member with mode 0755 and re-reads the archive to prove
+# it, so `tar -xf /dev/hd1` produces runnable binaries. If the interpreter is
+# unavailable the recipe degrades to `tar -cf` and says so.
+ifeq ($(POSIX_SH),1)
 package: all
-	@tar -cf "$(PAYLOAD)" -C "$(BUILD_DIR)" $(notdir $(BINARIES))
+	@if $(PYTHON) "$(PACKAGER)" --output "$(PAYLOAD)" --directory "$(BUILD_DIR)" \
+	    --mode 755 $(notdir $(BINARIES)); then \
+	  :; \
+	else \
+	  echo "[WARN] $(PYTHON) is unavailable - falling back to plain tar -cf;" >&2; \
+	  echo "[WARN] the guest may need 'chmod +x' after extraction." >&2; \
+	  tar -cf "$(PAYLOAD)" -C "$(BUILD_DIR)" $(notdir $(BINARIES)) || exit 1; \
+	fi
 	@echo packaged: $(PAYLOAD) [$(notdir $(BINARIES))]
+	@tar -tvf "$(PAYLOAD)"
+else
+package: all
+	@$(PYTHON) "$(PACKAGER)" --output "$(PAYLOAD)" --directory "$(BUILD_DIR)" --mode 755 $(notdir $(BINARIES)) || (echo [WARN] python packaging helper unavailable - falling back to plain tar -cf & tar -cf "$(PAYLOAD)" -C "$(BUILD_DIR)" $(notdir $(BINARIES)))
+	@echo packaged: $(PAYLOAD) [$(notdir $(BINARIES))]
+	@tar -tvf "$(PAYLOAD)"
+endif
 
 # Re-check the produced binary really is a QNX Neutrino ELF.
 ifeq ($(POSIX_SH),1)
