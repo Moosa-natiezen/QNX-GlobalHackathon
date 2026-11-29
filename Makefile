@@ -176,7 +176,7 @@ $(UI_HEADER): $(UI_HTML) $(GEN_UI) | $(BUILD_DIR)
 	@set -e; \
 	in="$(UI_HTML)"; out="$(UI_HEADER)"; tmp="$$out.tmp"; \
 	if [ ! -s "$$in" ]; then echo "error: cannot read $$in or it is empty" >&2; exit 1; fi; \
-	if ! tr 'A-Z' 'a-z' < "$$in" | grep -q '<html' || ! tr 'A-Z' 'a-z' < "$$in" | grep -q '</html>'; then \
+	if ! tr -d '\r' < "$$in" | grep -qi '<html' || ! tr -d '\r' < "$$in" | grep -qi '</html>'; then \
 	  echo "error: $$in is not a complete HTML document" >&2; exit 1; \
 	fi; \
 	length=$$(wc -c < "$$in" | tr -d ' \t\r\n'); \
