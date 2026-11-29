@@ -173,10 +173,13 @@ binaries, each with
 
 The cockpit is embedded, never fetched: before compiling `pulsed`, `make` runs
 `scripts/gen_ui_asset.py` to turn `web/index.html` into `build/pulse_ui_asset.h`, then
-compiles `pulsed` with `-Ibuild -lsocket`. Python 3 is a **build-host** requirement only
-(`python3` under a POSIX shell, `py` under `cmd.exe`; override with `make PYTHON=...`);
-nothing Python-related runs on QNX. The generated header is build output: it is
-git-ignored and regenerated on every change to the HTML.
+compiles `pulsed` with `-Ibuild -lsocket`. Python 3 is a **build-host** convenience only;
+nothing Python-related runs on QNX. `make` probes `py -3`, `python3` and `python` with a
+trivial import before using one, so the non-executable Microsoft Store `python3` stub on
+Windows is skipped instead of failing the build (override with `make PYTHON=...`). With no
+working interpreter under a POSIX shell, an inline `sh`/`od`/`awk` recipe writes the same
+header, so `make` still produces a buildable `pulsed`. The generated header is build
+output: it is git-ignored and regenerated on every change to the HTML.
 
 ### 2. Package the payload
 
@@ -188,7 +191,8 @@ The tar holds bare file names, so the guest untars it straight into a directory.
 member is written with mode **0755** by `scripts/package_payload.py` (which re-reads the
 archive to prove it), so extraction yields executable binaries on QNX without a manual
 `chmod +x` — including on a Windows host, where the cross-compiled files have no exec bit
-at all. If Python is missing the recipe falls back to plain `tar -cf` and warns.
+at all. If no working Python interpreter is found, the recipe falls back to plain
+`tar -cf` and warns.
 
 With `build/payload.tar` present, `scripts/run-qemu.sh` (and `scripts\win\run-qemu.ps1`)
 attaches it as a second raw IDE disk automatically and prints
