@@ -177,9 +177,11 @@ compiles `pulsed` with `-Ibuild -lsocket`. Python 3 is a **build-host** convenie
 nothing Python-related runs on QNX. `make` probes `py -3`, `python3` and `python` with a
 trivial import before using one, so the non-executable Microsoft Store `python3` stub on
 Windows is skipped instead of failing the build (override with `make PYTHON=...`). With no
-working interpreter under a POSIX shell, an inline `sh`/`od`/`awk` recipe writes the same
-header, so `make` still produces a buildable `pulsed`. The generated header is build
-output: it is git-ignored and regenerated on every change to the HTML.
+working interpreter under a POSIX shell, an inline `sh`/`od`/`tr`/`sed` recipe writes the
+same header, so `make` still produces a buildable `pulsed`; the length comes from C's
+`sizeof`, so neither `wc` nor `awk` is required (the `/usr/bin/sh` bundled with a Windows
+QNX toolchain has neither). The generated header is build output: it is git-ignored and
+regenerated on every change to the HTML.
 
 ### 2. Package the payload
 
