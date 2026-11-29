@@ -175,12 +175,13 @@ $(TARGET): $(SRC) | $(BUILD_DIR)
 # It needs neither python nor od/wc/awk: the /usr/bin/sh that ships with a
 # Windows QNX toolchain has no awk or wc, and its od rejects the GNU
 # `-An -v -tx1` flags. So the byte list comes from xxd or hexdump when one is
-# installed, and otherwise from a pure sh loop that reads the file through dd
-# and formats each byte with the shell's own printf builtin. The length is C's
-# sizeof(PULSE_UI_HTML) - 1u, so nothing counts bytes at build time. (A NUL
-# byte cannot live in a shell variable, so a document containing one takes a
-# slower byte-at-a-time path that is still exact.) Each command stays on one
-# physical line because make splits a recipe at newlines.
+# installed, and otherwise from a pure sh loop that reads 1 KiB at a time with
+# dd and formats each byte with the shell's own printf builtin. The length is
+# C's sizeof(PULSE_UI_HTML) - 1u, so nothing counts bytes at build time. It
+# also avoids cmp, which the same /usr/bin/sh does not ship either: the UI is
+# plain UTF-8 HTML, so the sh loop is entered directly instead of probing for
+# NUL bytes first. Each command stays on one physical line because make splits
+# a recipe at newlines.
 ifeq ($(strip $(PYTHON)),)
 $(UI_HEADER): $(UI_HTML) $(GEN_UI) | $(BUILD_DIR)
 	@set -e; \
@@ -206,8 +207,7 @@ $(UI_HEADER): $(UI_HTML) $(GEN_UI) | $(BUILD_DIR)
 	  xxd -p -c 1 "$$in" | sed 's/^/    0x/; s/$$/,/' >> "$$tmp"; \
 	elif command -v hexdump >/dev/null 2>&1; then \
 	  hexdump -v -e '1/1 "%02x\n"' "$$in" | sed 's/^/    0x/; s/$$/,/' >> "$$tmp"; \
-	elif tr -d '\000' < "$$in" > "$$tmp.nonul" && cmp -s "$$tmp.nonul" "$$in"; then \
-	  rm -f "$$tmp.nonul"; \
+	else \
 	  off=0; \
 	  while :; do \
 	    chunk=$$(dd if="$$in" bs=1024 skip="$$off" count=1 2>/dev/null; printf Z); \
@@ -221,23 +221,6 @@ $(UI_HEADER): $(UI_HTML) $(GEN_UI) | $(BUILD_DIR)
 	      else printf '    0x%02x,\n' "'$$ch"; fi; \
 	    done; \
 	  done >> "$$tmp"; \
-	else \
-	  rm -f "$$tmp.nonul"; \
-	  echo "note: $$in contains NUL bytes - using the byte-at-a-time sh fallback" >&2; \
-	  printf '\n' > "$$tmp.newline"; \
-	  off=0; \
-	  while :; do \
-	    dd if="$$in" bs=1 skip="$$off" count=1 of="$$tmp.byte" 2>/dev/null; \
-	    [ -s "$$tmp.byte" ] || break; \
-	    IFS= read -r ch < "$$tmp.byte" || true; \
-	    if [ -z "$$ch" ]; then \
-	      if cmp -s "$$tmp.byte" "$$tmp.newline"; then printf '    0x0a,\n'; \
-	      else printf '    0x00,\n'; fi; \
-	    elif [ "$$ch" = "'" ]; then printf '    0x27,\n'; \
-	    else printf '    0x%02x,\n' "'$$ch"; fi; \
-	    off=$$((off + 1)); \
-	  done >> "$$tmp"; \
-	  rm -f "$$tmp.byte" "$$tmp.newline"; \
 	fi; \
 	printf '%s\n' \
 	  '    0x00' \
@@ -250,7 +233,7 @@ $(UI_HEADER): $(UI_HTML) $(GEN_UI) | $(BUILD_DIR)
 	  '#endif /* PULSE_UI_ASSET_H */' >> "$$tmp"; \
 	count=$$(grep -cE '^    0x[0-9a-fA-F]{2},$$' "$$tmp" || true); \
 	case "$$count" in ''|0) echo "error: could not encode any bytes from $$in" >&2; rm -f "$$tmp"; exit 1;; esac; \
-	if [ -f "$$out" ] && cmp -s "$$tmp" "$$out"; then \
+	if [ -f "$$out" ] && command -v cmp >/dev/null 2>&1 && cmp -s "$$tmp" "$$out"; then \
 	  rm -f "$$tmp"; \
 	  echo "unchanged $$out ($$count bytes of HTML, POSIX sh fallback)"; \
 	else \

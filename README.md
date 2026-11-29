@@ -180,8 +180,8 @@ Windows is skipped instead of failing the build (override with `make PYTHON=...`
 working interpreter under a POSIX shell, an inline **pure POSIX `sh`** recipe writes the
 same header, so `make` still produces a buildable `pulsed`. It uses `xxd` or `hexdump`
 when one is installed and otherwise a `dd` + shell-`printf` byte loop, so it needs no
-`od`, `wc`, `awk` or `python` at all — the `/usr/bin/sh` bundled with a Windows QNX
-toolchain has no `awk`/`wc` and its `od` rejects GNU `-An -v -tx1` — and the length comes
+`od`, `wc`, `awk`, `cmp` or `python` at all — the `/usr/bin/sh` bundled with a Windows QNX
+toolchain has no `awk`/`wc`/`cmp` and its `od` rejects GNU `-An -v -tx1` — and the length comes
 from C's `sizeof(PULSE_UI_HTML) - 1u`, not a build-time counter. The generated header is
 build output: it is git-ignored and regenerated on every change to the HTML.
 
