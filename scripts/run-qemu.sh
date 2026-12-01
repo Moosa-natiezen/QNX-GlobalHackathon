@@ -6,7 +6,7 @@
 # host network setup:
 #   ssh  -p 2222 root@localhost      (guest :22)
 #   scp  -P 2222 build/hello_qnx root@localhost:/tmp/
-#   http://localhost:8000/           (guest app port)
+#   http://localhost:8080/           (guest app port; 8000 is qconn's)
 #
 # build/payload.tar (make package) is attached as a second raw IDE disk, so an
 # interactive session can refresh the binary without ssh:
@@ -19,7 +19,7 @@
 #   QNX_QEMU_CPU    max   (-cpu model; qemu64 stalls QNX 8.0 before serial init)
 #   HEADLESS        1  (0 = open a graphical window)
 #   QNX_SSH_PORT    2222
-#   QNX_APP_PORT    8000
+#   QNX_APP_PORT    8080
 #   QNX_PAYLOAD     build/payload.tar  (empty = attach no payload drive)
 #   QNX_EXTRA_ARGS  extra arguments appended verbatim to the qemu command
 #
@@ -38,7 +38,7 @@ QNX_CPUS="${QNX_CPUS:-2}"
 QNX_QEMU_CPU="${QNX_QEMU_CPU:-max}"
 HEADLESS="${HEADLESS:-1}"
 QNX_SSH_PORT="${QNX_SSH_PORT:-2222}"
-QNX_APP_PORT="${QNX_APP_PORT:-8000}"
+QNX_APP_PORT="${QNX_APP_PORT:-8080}"
 QNX_EXTRA_ARGS="${QNX_EXTRA_ARGS:-}"
 QNX_PAYLOAD="${QNX_PAYLOAD:-}"
 PAYLOAD_SET=0
@@ -152,7 +152,7 @@ args=(
     -m "$QNX_RAM"
     -smp "$QNX_CPUS"
     -cpu "$QNX_QEMU_CPU"
-    -netdev "user,id=net0,hostfwd=tcp::${QNX_SSH_PORT}-:22,hostfwd=tcp::${QNX_APP_PORT}-:8000"
+    -netdev "user,id=net0,hostfwd=tcp::${QNX_SSH_PORT}-:22,hostfwd=tcp::${QNX_APP_PORT}-:8080"
     -device "virtio-net-pci,netdev=net0"
 )
 

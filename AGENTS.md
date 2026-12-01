@@ -14,7 +14,7 @@ how plausible it looks on a host.
   section 8.
 - **Scope now covers both phases:** shared protocol header, `/dev/pulse` resource manager,
   `/proc` inspector, stress client, the multi-binary `make` pipeline, and the embedded
-  HTTP/SSE cockpit on port 8000 (`web/index.html` compiled into `pulsed`). The maintainer
+  HTTP/SSE cockpit on port 8080 (`web/index.html` compiled into `pulsed`). The maintainer
   asked for Phase 2 explicitly; `_PULSE_CODE_COIDDEATH` attribution is still outstanding.
 - `src/hello_qnx.c` is the toolchain smoke test and must keep working; keep it intact and
   in the payload. `scripts/` is shared tooling: change it minimally and keep every `.sh`
@@ -166,7 +166,7 @@ QNX Neutrino 8.0*. This is the hackathon submission; the scope below does not dr
 
 | Binary | Source | Role |
 | ------ | ------ | ---- |
-| `pulsed` | `src/pulsed.c` | Custom `/dev/pulse` resource manager (`resmgr_attach`, `io_devctl`, `io_read`), `/proc` thread and IPC inspector (`DCMD_PROC_INFO`, `DCMD_PROC_TIDSTATUS`), and -- in Phase 2 -- an embedded port 8000 HTTP/SSE server that serves the UI from memory |
+| `pulsed` | `src/pulsed.c` | Custom `/dev/pulse` resource manager (`resmgr_attach`, `io_devctl`, `io_read`), `/proc` thread and IPC inspector (`DCMD_PROC_INFO`, `DCMD_PROC_TIDSTATUS`), and -- in Phase 2 -- an embedded port 8080 HTTP/SSE server that serves the UI from memory |
 | `pulse_stress` | `src/pulse_stress.c` | Real-time `SCHED_FIFO`/`SCHED_RR` workload and fault generator: `ClockCycles()` + `SYSPAGE_ENTRY(qtime)->cycles_per_sec` jitter in nanoseconds, records submitted with `devctl(DCMD_PULSE_EMIT)` |
 | `hello_qnx` | `src/hello_qnx.c` | Toolchain smoke test. Kept intact and shipped in the payload; not part of the product |
 
@@ -195,7 +195,7 @@ Therefore:
 | Phase | Scope | State |
 | ----- | ----- | ----- |
 | 1 | Protocol header, `/dev/pulse` resmgr, `/proc` inspector, `pulse_stress`, multi-binary `make` and `make package` | code written; **not built or run on QNX yet** |
-| 2 | Generated `pulse_ui_asset.h`, HTTP + SSE on port 8000 (`/`, `/api/snapshot`, `/api/events`, `POST /api/stress`), `pulse_stress --mode normal|burst|inversion`, live browser view | code written; **not built or run on QNX yet** |
+| 2 | Generated `pulse_ui_asset.h`, HTTP + SSE on port 8080 (`/`, `/api/snapshot`, `/api/events`, `POST /api/stress`), `pulse_stress --mode normal|burst|inversion`, live browser view | code written; **not built or run on QNX yet** |
 | 2b | `_PULSE_CODE_COIDDEATH` client-death attribution | not implemented |
 
 Nothing in Phase 1 may be presented as working until its output is captured from a real

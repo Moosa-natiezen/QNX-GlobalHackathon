@@ -326,7 +326,7 @@ cat <<EOF
      ssh -p 2222 root@localhost
      scp -P 2222 build/hello_qnx root@localhost:/tmp/
      ssh -p 2222 root@localhost /tmp/hello_qnx
-   The guest app port is forwarded too: http://localhost:8000/
+   The guest app port is forwarded too: http://localhost:8080/
 
 Notes:
    - the VM disk is never committed (images/ is gitignored)

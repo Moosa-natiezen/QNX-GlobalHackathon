@@ -471,7 +471,7 @@ Write-Host @"
      ssh -p 2222 root@localhost
      type build\hello_qnx | ssh -p 2222 root@localhost "cat > /data/home/root/hello_qnx && chmod +x /data/home/root/hello_qnx"
      ssh -p 2222 root@localhost /data/home/root/hello_qnx
-   The guest app port is forwarded too: http://localhost:8000/
+   The guest app port is forwarded too: http://localhost:8080/
 
 Notes:
    - the VM disk is never committed (images\ is gitignored)

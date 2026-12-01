@@ -2,7 +2,7 @@
 
 > **Target:** QNX Neutrino RTOS **8.0** (QNX SDP 8.0 / QNX Everywhere), `x86_64`.
 > **Status:** Phase 1 (protocol + `/dev/pulse` resource manager + stress client + multi-binary
-> build) and Phase 2 (embedded HTTP/SSE cockpit on port 8000) are written but have **not been
+> build) and Phase 2 (embedded HTTP/SSE cockpit on port 8080) are written but have **not been
 > built or run on QNX yet**. Everything is labelled accordingly; see [Phase status](#phase-status).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -21,7 +21,7 @@ actually real-time: **how threads are scheduled** and **how late they really wak
 - **Approach:** a small resource manager owns `/dev/pulse` and is the single collection
   point. Any thread can push a telemetry record to it with `devctl()`, the same process
   reads the live process/thread/priority census out of `/proc`, and one self-contained
-  web view (Phase 2) renders both over port 8000.
+  web view (Phase 2) renders both over port 8080.
 - **QNX-native mechanism:** message passing and a resource manager, not sampling. The
   measurement itself is taken on the kernel's own time base with `ClockCycles()` scaled by
   `SYSPAGE_ENTRY(qtime)->cycles_per_sec`, so a reported "41 us late" is a real nanosecond
@@ -37,7 +37,7 @@ actually real-time: **how threads are scheduled** and **how late they really wak
 | 4 | Real wake-up jitter for `SCHED_FIFO` / `SCHED_RR` threads | `pthread_attr_setschedpolicy` + `clock_nanosleep(TIMER_ABSTIME)` + `ClockCycles` |
 | 5 | Pulse transport proven before any UI exists | `ChannelCreate`, `ConnectAttach`, `MsgDeliverEvent`, `MsgReceivePulse` (`pulsed --self-test`) |
 | 6 | UI served entirely from `pulsed` memory, no CDN and no files on QNX | generated `build/pulse_ui_asset.h` compiled into the daemon |
-| 7 | HTTP + Server-Sent Events telemetry on port 8000 | BSD sockets (`-lsocket`), one detached thread per client, 250 ms `text/event-stream` frames |
+| 7 | HTTP + Server-Sent Events telemetry on port 8080 (8000 is `qconn`'s) | BSD sockets (`-lsocket`), one detached thread per client, 250 ms `text/event-stream` frames |
 | 8 | Browser-triggered real-time faults inside the guest | `posix_spawn` of `pulse_stress` from `POST /api/stress` |
 
 ---
@@ -69,12 +69,12 @@ actually real-time: **how threads are scheduled** and **how late they really wak
  +---------------------------+          |    /proc/<pid>/as + DCMD_PROC_INFO          |
                                         |    DCMD_PROC_TIDSTATUS -> prio + policy     |
                                         |                                             |
-                                        |  Phase 2: HTTP + SSE on :8000, UI bytes     |
+                                        |  Phase 2: HTTP + SSE on :8080, UI bytes     |
                                         |  compiled into the binary (generated header)|
                                         +----------------------+----------------------+
                                                                |
  host side                                                     |
- browser  <============== QEMU hostfwd tcp::8000-:8000 =======+
+ browser  <============== QEMU hostfwd tcp::8080-:8080 =======+
 ```
 
 Data flow in one line: a thread measures its own lateness, ships a `pulse_event_t` to a
@@ -212,7 +212,7 @@ attaches it as a second raw IDE disk automatically and prints
 
 ```bash
 ./scripts/run-qemu.sh -n   # dry run: print the exact qemu command line
-./scripts/run-qemu.sh      # headless boot, serial console, ssh on 2222, app port 8000
+./scripts/run-qemu.sh      # headless boot, serial console, ssh on 2222, app port 8080
 ```
 
 ### 4. Deploy and run in the guest
@@ -238,16 +238,17 @@ cat /dev/pulse
 pidin | head -20
 sin
 
-# 5. Cockpit: pulsed now serves the UI from its own memory on 0.0.0.0:8000
-#    In the host browser: http://127.0.0.1:8000/   (QEMU hostfwd tcp::8000-:8000)
+# 5. Cockpit: pulsed now serves the UI from its own memory on 0.0.0.0:8080
+#    (port 8000 is taken by qconn, which QNX 8.0 images start by default)
+#    In the host browser: http://127.0.0.1:8080/   (QEMU hostfwd tcp::8080-:8080)
 #    Or from the host shell, without a browser:
-curl -s  http://127.0.0.1:8000/api/snapshot | head -c 400; echo
-curl -sN http://127.0.0.1:8000/api/events | head -3
-curl -s -X POST 'http://127.0.0.1:8000/api/stress?mode=burst'
+curl -s  http://127.0.0.1:8080/api/snapshot | head -c 400; echo
+curl -sN http://127.0.0.1:8080/api/events | head -3
+curl -s -X POST 'http://127.0.0.1:8080/api/stress?mode=burst'
 
 # CLI-only runs never bind a socket:
 /data/home/root/pulsed --no-http &
-/data/home/root/pulsed --port 8080 &
+/data/home/root/pulsed --port 9000 &   # explicit override on top of the 8080 default
 ```
 
 | Endpoint | Purpose |
@@ -295,7 +296,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win\smoke-test.ps1
 | ------ | ------- |
 | `scripts\win\verify-env.ps1` | find `qnxsdp-env.bat`, import `QNX_HOST`/`QNX_TARGET`, add QEMU to `PATH`, check `qcc.exe`, `mkqnximage`, `make`, `qemu-system-x86_64.exe` |
 | `scripts\win\build-qnx-image.ps1` | `mkqnximage --type=qemu --arch=x86_64 --build` -> `images\qnx800-x86_64.vmdk` |
-| `scripts\win\run-qemu.ps1` | boot the image with user-mode networking (ssh on 2222, guest app on 8000), auto-attach `build\payload.tar` as `/dev/hd1`, `-Headless` for a TCP serial console |
+| `scripts\win\run-qemu.ps1` | boot the image with user-mode networking (ssh on 2222, guest app on 8080), auto-attach `build\payload.tar` as `/dev/hd1`, `-Headless` for a TCP serial console |
 | `scripts\win\smoke-test.ps1` | build + `build\payload.tar` + image + headless boot; untars and runs the payload over the serial console (no sshd) |
 
 The `Makefile` picks its recipes from the shell GNU make actually uses, not from the OS

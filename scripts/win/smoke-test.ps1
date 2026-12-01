@@ -161,7 +161,7 @@ function New-QemuArguments {
     # console comes up, so ask for the widest CPU model available.
     $arguments.Add('-cpu');     $arguments.Add($(if ($env:QNX_QEMU_CPU) { $env:QNX_QEMU_CPU } else { 'max' }))
     # Only the guest app port is forwarded now - nothing in the guest listens on :22.
-    $arguments.Add('-netdev');  $arguments.Add('user,id=net0,hostfwd=tcp::8000-:8000')
+    $arguments.Add('-netdev');  $arguments.Add('user,id=net0,hostfwd=tcp::8080-:8080')
     $arguments.Add('-device');  $arguments.Add('virtio-net-pci,netdev=net0')
     if ($Format -eq 'kernel') {
         $arguments.Add('-kernel'); $arguments.Add($Path)

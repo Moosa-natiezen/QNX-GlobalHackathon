@@ -69,7 +69,7 @@ export QNX_IMAGE_PATH="$PWD/images/qnx800-x86_64.vmdk"   # optional, auto-detect
 ```
 
 Do not hand-roll a QEMU command line: `scripts/run-qemu.sh` already configures user-mode
-networking (SSH on `2222`, app port `8000`) and handles `.vmdk`/`.img`/`.qcow2`/`.ifs`.
+networking (SSH on `2222`, app port `8080`) and handles `.vmdk`/`.img`/`.qcow2`/`.ifs`.
 Use its `--dry-run` to see the exact command being run.
 
 ## 3. Boot

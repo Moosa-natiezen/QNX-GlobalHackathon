@@ -9,7 +9,7 @@
 
         ssh  -p 2222 root@localhost
         type build\hello_qnx | ssh -p 2222 root@localhost "cat > /tmp/hello_qnx"
-        http://localhost:8000/                  (guest app port)
+        http://localhost:8080/                  (guest app port; 8000 is qconn's)
 
     With -Headless the VM runs without a window and the QNX serial console is
     exposed on tcp:127.0.0.1:<SerialPort>, e.g.:
@@ -44,7 +44,8 @@
     Host port forwarded to guest :22. Default 2222.
 
 .PARAMETER AppPort
-    Host port forwarded to guest :8000. Default 8000.
+    Host port forwarded to guest :8080. Default 8080. (Guest :8000 belongs to
+    qconn, which QNX 8.0 images start by default.)
 
 .PARAMETER Payload
     Tar file attached as a second raw IDE disk (index=1 -> /dev/hd1 in the
@@ -80,7 +81,7 @@ param(
     [switch]$Headless,
     [int]$SerialPort = 4444,
     [int]$SshPort = 2222,
-    [int]$AppPort = 8000,
+    [int]$AppPort = 8080,
     [string]$Payload,
     [switch]$NoPayload,
     [string]$ExtraArgs,
@@ -228,7 +229,7 @@ $arguments.Add('-name');    $arguments.Add('qnx800')
 $arguments.Add('-m');       $arguments.Add($Ram)
 $arguments.Add('-smp');     $arguments.Add("$Cpus")
 $arguments.Add('-cpu');     $arguments.Add($Cpu)
-$arguments.Add('-netdev');  $arguments.Add("user,id=net0,hostfwd=tcp::$SshPort-:22,hostfwd=tcp::$AppPort-:8000")
+$arguments.Add('-netdev');  $arguments.Add("user,id=net0,hostfwd=tcp::$SshPort-:22,hostfwd=tcp::$AppPort-:8080")
 $arguments.Add('-device');  $arguments.Add('virtio-net-pci,netdev=net0')
 
 if ($format -eq 'kernel') {

@@ -17,7 +17,7 @@
  *      names come from /proc/<pid>/cmdline; thread states stay raw because
  *      procfs_status.state is a bitmask, not an enum.
  *
- *   3. Serve the cockpit on 0.0.0.0:8000 (BSD sockets, -lsocket). The UI is
+ *   3. Serve the cockpit on 0.0.0.0:8080 (BSD sockets, -lsocket). The UI is
  *      compiled into this binary from web/index.html, never read from disk:
  *        GET  /               web/index.html, straight out of PULSE_UI_HTML
  *        GET  /api/snapshot   one JSON document incl. a fresh /proc scan
@@ -29,7 +29,7 @@
  *
  * Modes:
  *   pulsed               attach /dev/pulse, serve, and start the cockpit
- *   pulsed --port N      cockpit port (default 8000)
+ *   pulsed --port N      cockpit port (default 8080; 8000 is qconn's)
  *   pulsed --no-http     attach /dev/pulse only, bind no socket
  *   pulsed --once        attach, prove the namespace entry, inspect /proc, exit
  *   pulsed --self-test   no attach: /proc walk, ClockCycles/qtime math, a real
@@ -44,8 +44,8 @@
  *   /data/home/root/pulsed --self-test
  *   /data/home/root/pulsed --once          # then: ls -l /dev/pulse
  *   /data/home/root/pulsed &               # then: cat /dev/pulse
- *   # and on the host, with hostfwd=tcp::8000-:8000 (scripts/run-qemu.*):
- *   #   http://127.0.0.1:8000/
+ *   # and on the host, with hostfwd=tcp::8080-:8080 (scripts/run-qemu.*):
+ *   #   http://127.0.0.1:8080/
  *
  * UNVERIFIED until it is actually run on QNX SDP 8.0: this file is cross-
  * compiled by qcc, never by a host toolchain (see the #error below).
@@ -130,7 +130,7 @@
 #define PULSE_SELFTEST_CODE (_PULSE_CODE_MINAVAIL + 1)
 
 /* Embedded HTTP/SSE cockpit. */
-#define PULSE_HTTP_DEFAULT_PORT 8000
+#define PULSE_HTTP_DEFAULT_PORT 8080
 #define PULSE_HTTP_BACKLOG      8
 #define PULSE_HTTP_REQUEST_MAX  2048
 #define PULSE_HTTP_JSON_MAX     24576
