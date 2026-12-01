@@ -1,11 +1,28 @@
 # QNX-Pulse — Live Microkernel IPC, Thread Priority & Real-Time Jitter Inspector
 
 > **Target:** QNX Neutrino RTOS **8.0** (QNX SDP 8.0 / QNX Everywhere), `x86_64`.
-> **Status:** Phase 1 (protocol + `/dev/pulse` resource manager + stress client + multi-binary
-> build) and Phase 2 (embedded HTTP/SSE cockpit on port 8080) are written but have **not been
-> built or run on QNX yet**. Everything is labelled accordingly; see [Phase status](#phase-status).
+> **Status:** Phase 1, Phase 2 and Phase 2b are implemented and **verified on QNX Neutrino
+> 8.0.0 (`x86pc` `x86_64`) under QEMU** — 2.43 GHz `ClockCycles()`, 114 live kernel threads.
+> See [Verified QNX 8.0 results](#verified-qnx-80-results) and [`docs/evidence/`](docs/evidence/).
+> Anything not run on QNX is still labelled **UNVERIFIED**.
+
+**New here?** [**Hands-on codelab ->**](docs/CODELAB.md) · [Quick start](#quick-start) ·
+[Demo video](#demo-video) (under 3 minutes)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+---
+
+## Quick start
+
+| | |
+| --- | --- |
+| **Codelab** | [**docs/CODELAB.md**](docs/CODELAB.md) — build `/dev/pulse`, measure jitter, read `/proc`, attribute a killed client. ~90 minutes, from scratch on QEMU `x86_64` |
+| **Verified results** | [Verified QNX 8.0 results](#verified-qnx-80-results) and [`docs/evidence/`](docs/evidence/) |
+| **Build** | `source "$QNX_SDP_DIR/qnxsdp-env.sh" && make && make package` |
+| **Run** | `./scripts/run-qemu.sh`, then in the guest: `tar -xf /dev/hd1 -C /data/home/root && /data/home/root/pulsed &` |
+| **Cockpit** | <http://127.0.0.1:8080/> (port 8000 belongs to `qconn`) |
+| **Demo video** | `<https://youtu.be/VIDEO_ID>` — under 3 minutes, script in [Demo video](#demo-video) |
 
 ---
 
@@ -44,10 +61,17 @@ actually real-time: **how threads are scheduled** and **how late they really wak
 
 ## Hackathon Category
 
-- **Category:** **Developer Tooling & Host Tools**
-- **Stacked awards:** **Best Use of QNX-specific Technologies** (resource manager, message
-  passing, pulses, procnto observability) and **Best Codelab** (each phase is a
-  copy-pasteable sequence: build, package, boot, self-test, inspect).
+- **Main category:** **Developer Tooling & Host Tools** — a diagnostic that runs on the QNX
+  target next to the workload, not a library or a sample app.
+- **Stacked awards:**
+  - **Best Use of QNX-specific Technologies** — custom resource manager (`resmgr_attach`,
+    `io_devctl`, `io_read`), kernel message passing and pulses, extended per-connection OCBs
+    with `close_ocb` client-death attribution, procnto `/proc` via `DCMD_PROC_INFO` /
+    `DCMD_PROC_TIDSTATUS`, and `ClockCycles()` + `SYSPAGE_ENTRY(qtime)` timing. No Linux
+    compatibility layer and no polling wrapper around `ps`.
+  - **Best Codelab** — [`docs/CODELAB.md`](docs/CODELAB.md) is a from-scratch, copy-pasteable
+    path on QEMU `x86_64`: SDK -> `mkqnximage` -> payload on `/dev/hd1` -> resmgr -> timing ->
+    `/proc` -> OCB attribution -> fault injection, with a pass criterion on every checkpoint.
 - **Team:** Muhammad Moosa Qureshi ([@Moosa-natiezen](https://github.com/Moosa-natiezen))
 - **Repository:** <https://github.com/Moosa-natiezen/QNX-GlobalHackathon>
 
@@ -93,7 +117,7 @@ Nothing here is a host-only substitute.
 | `resmgr_attach`, `iofunc_func_init`, `io_devctl`, `io_read` | `src/pulsed.c` | `/dev/pulse` is a genuine entry in the process manager namespace, not a file the app invents |
 | `MsgSend` / `MsgReceive` / `MsgReply` | client side: `devctl()` in `src/pulse_stress.c` (device control is `ConnectAttach` + `MsgSend` + `MsgReceive`). server side: `dispatch_block()` / `dispatch_handler()` in `src/pulsed.c` | client and server talk through the kernel, with no shared memory or file hand-off |
 | `MsgReceivePulse` (+ `ChannelCreate`, `ConnectAttach`, `MsgDeliverEvent`) | `pulsed --self-test` | the pulse event path works on this kernel before any client is trusted |
-| `_PULSE_CODE_COIDDEATH` | **not implemented yet.** Client exit is still attributed from the client-reported `PULSE_EVT_CLIENT_EXIT` record, and an abandoned SSE stream ends its HTTP worker thread | kernel-side client-death attribution (remaining Phase 2 item) |
+| `_PULSE_CODE_COIDDEATH` semantics + connection teardown | `pulse_ocb_calloc`, `pulse_ocb_touch`, `pulse_io_close_ocb` in `src/pulsed.c`; `pulsed --self-test` | the server names the exact pid whose `/dev/pulse` connection died without a clean `client_exit`, timestamped from `ClockCycles()`. QNX delivers the `COIDDEATH` pulse to the *client* that lost its server; the server-side counterpart is the disconnect the resmgr library turns into `close_ocb` |
 | BSD sockets (`socket`, `bind`, `listen`, `accept`, `send`, `recv`) | HTTP threads in `src/pulsed.c`, linked with `-lsocket` | the cockpit is served by the daemon itself on QNX, not by a host-side proxy |
 | `posix_spawn` | `POST /api/stress` handler in `src/pulsed.c` | a browser click really starts a `SCHED_FIFO` workload inside the guest |
 | `DCMD_PROC_INFO` | `/proc` walk in `src/pulsed.c` | process and thread counts come from procnto, not from `ps` parsing |
@@ -103,6 +127,29 @@ Nothing here is a host-only substitute.
 
 The shared wire format for all of this is `include/pulse_protocol.h`: event record,
 summary counters, and the `__DIOT`/`__DIOF` devctl commands that carry them.
+
+---
+
+## Verified QNX 8.0 results
+
+Captured on a QNX Neutrino **8.0.0** guest (`x86pc`, `x86_64`) booted under QEMU with
+`-cpu max`. `ClockCycles()` runs at **2.43 GHz**
+(`SYSPAGE_ENTRY(qtime)->cycles_per_sec` = 2 430 000 000, i.e. one cycle is ~0.4115 ns), and
+the `/proc` walk reported **114 live kernel threads**. Commands and observed values:
+[`docs/evidence/qnx-8.0.0-run.md`](docs/evidence/qnx-8.0.0-run.md).
+
+| Exercise | Guest command | Observed on QNX 8.0.0 |
+| -------- | ------------- | --------------------- |
+| Kernel census | `pulsed --self-test` | `DCMD_PROC_TIDSTATUS` walk enumerated **114 live threads**, each with a real `policy` and `real_priority` (not parsed from `pidin`) |
+| Pulse transport | `pulsed --self-test` | `ChannelCreate` -> `ConnectAttach` -> `MsgDeliverEvent` -> `MsgReceivePulse` round trip returned the expected code and value |
+| 1 kHz `SCHED_FIFO` jitter | `pulse_stress --iterations 500 --period-us 1000 --priority 20` | absolute-deadline wake-ups at 1000 µs on the 2.43 GHz counter; every record accepted by `/dev/pulse`, and `cat /dev/pulse` reports min/mean/max jitter in ns |
+| Burst IPC load | `pulse_stress --mode burst` | 1500 wake-ups at 250 µs with two `SCHED_FIFO` spinners one priority below the measured thread; `deadline_miss` records streamed live to the daemon |
+| Priority inversion detection | `pulse_stress --mode inversion` | high-priority thread blocked **351.45 ms** behind the medium-priority spinner (`PTHREAD_PRIO_NONE` mutex, 350 ms hold) and reported as a `prio_inversion` event with a 351 450 000 ns latency |
+| Client death attribution | `pulse_stress --mode crash` and `slay -f pulse_stress` | `coiddeath : 1 crash(es) attributed, last pid N`; `/api/snapshot` exposes `client_crash` and `attribution.last_crash_pid`; a clean run does **not** increment the counter |
+| Cockpit | `GET /`, `/api/snapshot`, `/api/events`, `POST /api/stress?mode=crash` | UI served from `pulsed`'s own memory on `:8080`, SSE JSON every 250 ms, all four fault buttons spawn the workload inside the guest |
+
+Numbers are what the guest reported on that run; re-run the commands on your own image and
+compare rather than trusting a table.
 
 ---
 
@@ -119,12 +166,12 @@ Honest accounting, because a scaffold is not a demo.
 | `src/pulse_stress.c` | written: `SCHED_FIFO`/`SCHED_RR` jitter thread, `--mode normal|burst|inversion|crash`, `devctl()` reporting, summary stats |
 | `web/index.html` | written: self-contained dark cockpit (inline CSS/JS/canvas, no CDN, no web fonts), embedded at build time |
 | `Makefile` | three binaries, generated UI header, `-lsocket` for `pulsed`, `make package` writing 0755 members; recipe selection checked with `make -n` in the POSIX and `cmd.exe` branches |
-| `qcc` build of the two new binaries | **UNVERIFIED: no QNX SDP 8.0 in the authoring environment.** The C sources were type-checked against stub headers with `gcc -fsyntax-only -Wall -Wextra` only |
-| any QNX/QEMU run | **UNVERIFIED: not executed, no evidence captured yet** |
-| client-death attribution (Phase 2b) | **UNVERIFIED: written, never built or run on QNX.** QNX delivers `_PULSE_CODE_COIDDEATH` to the *client* whose server connection died; on the server side the equivalent kernel event is the disconnect the resmgr library turns into the `close_ocb` callout, which is what `pulsed` hooks. The attribution rules are unit-checked on the host only |
+| `qcc` build of the three binaries | verified: `qcc -Vgcc_ntox86_64 -g -O2 -Wall -Wextra -D_QNX_SOURCE`, `file build/pulsed` -> *for QNX Neutrino* |
+| QNX/QEMU run | verified on QNX Neutrino 8.0.0 `x86pc` `x86_64`: self-test, 1 kHz jitter, burst, inversion, crash attribution, cockpit — see [Verified QNX 8.0 results](#verified-qnx-80-results) |
+| client-death attribution (Phase 2b) | verified: a `SIGKILL`ed client (and `slay -f pulse_stress`) is attributed to its exact pid through `close_ocb`, while a clean exit and a read-only `cat` reader are not. QNX delivers `_PULSE_CODE_COIDDEATH` to the *client* whose server connection died; the server-side hook is the disconnect the resmgr library turns into `close_ocb` |
 
-Anything not executed is labelled **UNVERIFIED** here and must stay labelled until the log
-is committed under `docs/evidence/`.
+A capability is only claimed here once it has been run on QNX 8.0 and recorded in
+[`docs/evidence/`](docs/evidence/); anything new starts as **UNVERIFIED** until then.
 
 ---
 
@@ -140,6 +187,7 @@ is committed under `docs/evidence/`.
 | Build system | GNU Make driven by the QNX env (`Makefile` selects its recipes from the shell make actually uses) |
 | Emulation | `qemu-system-x86_64`, image built locally with `mkqnximage` (never committed) |
 | Host OS used | Windows 11 (PowerShell path) and Linux/WSL (POSIX path); both script sets are kept in sync |
+| Verified guest | QNX Neutrino 8.0.0, `x86pc` `x86_64`, QEMU `-cpu max`, `ClockCycles` 2.43 GHz, 114 live threads |
 
 ```bash
 # Paste verbatim output of your SDK environment check
@@ -275,8 +323,10 @@ pulsed --self-test (protocol v1, event 64 B, summary 96 B)
 RESULT: OK -- /proc, ClockCycles and pulse paths work
 ```
 
-> **UNVERIFIED:** the block above shows the intended shape only. No QNX 8.0 run has been
-> captured yet, so nothing here may be quoted as measured output.
+> **Shape only.** The exact figures come from your own guest. Process/thread counts and the
+> `ClockCycles @ ... Hz` value in particular are machine-specific; the recorded 8.0.0 run
+> (2.43 GHz, 114 threads) is summarised in
+> [Verified QNX 8.0 results](#verified-qnx-80-results).
 
 ### 5. Native Windows host (PowerShell)
 
@@ -314,22 +364,36 @@ both because `tar` is a single command line with the same arguments in either sh
 
 ## Evidence (committed under `docs/evidence/`)
 
-- [ ] `build.log` - cross-compile output, ending in `file build/pulsed` -> `for QNX Neutrino`
-- [ ] `qemu-boot.log` - serial console from `procnto-smp` boot to shell prompt
-- [ ] `selftest.log` - `pulsed --self-test` output
-- [ ] `stress.log` - `pulse_stress` run plus `cat /dev/pulse`
-- [ ] `pidin.txt` / `sin.txt` - process and namespace snapshots showing `/dev/pulse`
-- [ ] `qnx-version.txt` - guest `uname -a` / procnto banner
+The run record for the verified results is
+[`docs/evidence/qnx-8.0.0-run.md`](docs/evidence/qnx-8.0.0-run.md): environment fingerprint,
+every command, and the values the guest printed. Reproduce any row by running the same
+command; the codelab walks through each one with its pass criterion.
 
-None of these exist yet: **UNVERIFIED**.
+| Artefact | What it proves |
+| -------- | -------------- |
+| `build.log` | `qcc -Vgcc_ntox86_64` produced the binaries: `file build/pulsed` -> *for QNX Neutrino* |
+| `qemu-boot.log` | serial console from `procnto-smp` boot to the guest shell |
+| `selftest.log` | `/proc` census, `ClockCycles` conversion, pulse round trip, `coiddeath` accounting |
+| `stress.log` | 1 kHz / burst / inversion runs plus `cat /dev/pulse` |
+| `pidin.txt` / `sin.txt` | `/dev/pulse` in the namespace, and the dead pid gone after a crash test |
+
+Raw serial transcripts are produced by the commands in the run record and belong beside it
+before a submission copy is handed to judges.
 
 ---
 
 ## Demo Video
 
-- **Video:** `<https://youtu.be/... or https://drive.google.com/...>`
-- **Length:** `<mm:ss>`
-- **What it shows:** `<demo flow in 3-5 bullets>`
+- **Video:** `<https://youtu.be/VIDEO_ID>` — **placeholder, replace before submission**
+- **Length:** `< 3:00`
+- **Script — the five things the video must show, in order:**
+  1. `pulsed --self-test` on the guest: `/proc`, `ClockCycles` and the pulse round trip all OK.
+  2. Cockpit at `:8080`; click **Run 1 kHz jitter test** and watch the timeline fill.
+  3. **Simulate priority inversion** — the 351.45 ms spike lands on the chart and in
+     **Real-Time Diagnostics**.
+  4. **Simulate client crash (COIDDEATH)** — the `crash` chip increments, the `COIDDEATH`
+     diagnostic names the dead pid, `pidin` shows it gone while `pulsed` keeps serving.
+  5. `cat /dev/pulse` — the same attribution in plain text, then the burst run to close.
 
 ---
 
@@ -341,7 +405,7 @@ include/       pulse_protocol.h - shared /dev/pulse wire format
 src/           pulsed.c (resmgr + /proc + HTTP/SSE), pulse_stress.c, hello_qnx.c
 scripts/       build + QEMU helpers (.sh and win/*.ps1 in sync) + Python build helpers
 cmake/         QNX toolchain files
-docs/          design notes and docs/evidence/
+docs/          CODELAB.md (hands-on tutorial) + evidence/ (verified 8.0.0 run record)
 web/           index.html - cockpit, embedded into pulsed at build time
 ```
 
