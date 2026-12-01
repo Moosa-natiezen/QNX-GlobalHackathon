@@ -115,12 +115,13 @@ Honest accounting, because a scaffold is not a demo.
 | `include/pulse_protocol.h` | written: event struct, summary counters, `DCMD_PULSE_EMIT` (`__DIOT`), `DCMD_PULSE_SNAPSHOT` (`__DIOF`) |
 | `src/pulsed.c` (Phase 1) | written: `/dev/pulse` resource manager, `/proc` + `DCMD_PROC_TIDSTATUS` census, `--once`, `--self-test`, daemon mode |
 | `src/pulsed.c` (Phase 2) | written: `GET /`, `/api/snapshot`, `/api/events` (SSE), `POST /api/stress`, `--port N`, `--no-http`, `pthread_mutex_t`-guarded telemetry, cached `/proc` census |
-| `src/pulse_stress.c` | written: `SCHED_FIFO`/`SCHED_RR` jitter thread, `--mode normal|burst|inversion`, `devctl()` reporting, summary stats |
+| `src/pulsed.c` (Phase 2b) | written: extended per-connection OCB holding `ctp->info.pid`/`scoid`, `close_ocb` callout feeding a synthesized `client_exit` record (`client_crash`, `attribution` in the JSON) for clients that die without a clean exit |
+| `src/pulse_stress.c` | written: `SCHED_FIFO`/`SCHED_RR` jitter thread, `--mode normal|burst|inversion|crash`, `devctl()` reporting, summary stats |
 | `web/index.html` | written: self-contained dark cockpit (inline CSS/JS/canvas, no CDN, no web fonts), embedded at build time |
 | `Makefile` | three binaries, generated UI header, `-lsocket` for `pulsed`, `make package` writing 0755 members; recipe selection checked with `make -n` in the POSIX and `cmd.exe` branches |
 | `qcc` build of the two new binaries | **UNVERIFIED: no QNX SDP 8.0 in the authoring environment.** The C sources were type-checked against stub headers with `gcc -fsyntax-only -Wall -Wextra` only |
 | any QNX/QEMU run | **UNVERIFIED: not executed, no evidence captured yet** |
-| `_PULSE_CODE_COIDDEATH` client-death attribution | not implemented |
+| client-death attribution (Phase 2b) | **UNVERIFIED: written, never built or run on QNX.** QNX delivers `_PULSE_CODE_COIDDEATH` to the *client* whose server connection died; on the server side the equivalent kernel event is the disconnect the resmgr library turns into the `close_ocb` callout, which is what `pulsed` hooks. The attribution rules are unit-checked on the host only |
 
 Anything not executed is labelled **UNVERIFIED** here and must stay labelled until the log
 is committed under `docs/evidence/`.
@@ -245,6 +246,10 @@ sin
 curl -s  http://127.0.0.1:8080/api/snapshot | head -c 400; echo
 curl -sN http://127.0.0.1:8080/api/events | head -3
 curl -s -X POST 'http://127.0.0.1:8080/api/stress?mode=burst'
+# Phase 2b: the spawned client SIGKILLs itself with /dev/pulse still open, so the
+# kernel destroys the connection and pulsed attributes the death to its pid.
+curl -s -X POST 'http://127.0.0.1:8080/api/stress?mode=crash'
+curl -s http://127.0.0.1:8080/api/snapshot | tr ',' '\n' | grep -E 'client_crash|last_crash_pid'
 
 # CLI-only runs never bind a socket:
 /data/home/root/pulsed --no-http &
@@ -256,7 +261,7 @@ curl -s -X POST 'http://127.0.0.1:8080/api/stress?mode=burst'
 | `GET /` | the cockpit, served from `PULSE_UI_HTML` (no file access on QNX) |
 | `GET /api/snapshot` | one JSON document with a fresh `/proc` scan |
 | `GET /api/events` | `text/event-stream`, one JSON frame every 250 ms |
-| `POST /api/stress?mode=normal|burst|inversion` | `posix_spawn` of `pulse_stress` next to `pulsed` (or `/data/home/root/pulse_stress`) |
+| `POST /api/stress?mode=normal|burst|inversion|crash` | `posix_spawn` of `pulse_stress` next to `pulsed` (or `/data/home/root/pulse_stress`); `crash` SIGKILLs the client mid-stream to exercise Phase 2b attribution |
 
 Expected shape of the output (values come from the guest, not from this document):
 

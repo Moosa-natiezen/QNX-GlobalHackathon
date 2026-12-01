@@ -15,7 +15,8 @@ how plausible it looks on a host.
 - **Scope now covers both phases:** shared protocol header, `/dev/pulse` resource manager,
   `/proc` inspector, stress client, the multi-binary `make` pipeline, and the embedded
   HTTP/SSE cockpit on port 8080 (`web/index.html` compiled into `pulsed`). The maintainer
-  asked for Phase 2 explicitly; `_PULSE_CODE_COIDDEATH` attribution is still outstanding.
+  asked for Phase 2 explicitly; Phase 2b client-death attribution is written but
+  **not built or run on QNX yet**.
 - `src/hello_qnx.c` is the toolchain smoke test and must keep working; keep it intact and
   in the payload. `scripts/` is shared tooling: change it minimally and keep every `.sh`
   file and its `scripts/win/*.ps1` counterpart consistent.
@@ -195,8 +196,8 @@ Therefore:
 | Phase | Scope | State |
 | ----- | ----- | ----- |
 | 1 | Protocol header, `/dev/pulse` resmgr, `/proc` inspector, `pulse_stress`, multi-binary `make` and `make package` | code written; **not built or run on QNX yet** |
-| 2 | Generated `pulse_ui_asset.h`, HTTP + SSE on port 8080 (`/`, `/api/snapshot`, `/api/events`, `POST /api/stress`), `pulse_stress --mode normal|burst|inversion`, live browser view | code written; **not built or run on QNX yet** |
-| 2b | `_PULSE_CODE_COIDDEATH` client-death attribution | not implemented |
+| 2 | Generated `pulse_ui_asset.h`, HTTP + SSE on port 8080 (`/`, `/api/snapshot`, `/api/events`, `POST /api/stress`), `pulse_stress --mode normal|burst|inversion|crash`, live browser view | code written; **not built or run on QNX yet** |
+| 2b | Client-death attribution: extended per-connection OCB (`ctp->info.pid` + `scoid`), `close_ocb` callout, synthesized `client_exit` record with the dead pid, `client_crash` counter, `pulse_stress --mode crash`, cockpit trigger. QNX delivers `_PULSE_CODE_COIDDEATH` to the *client* whose server connection died; the server-side counterpart hooked here is the disconnect the resmgr library turns into `close_ocb` | code written; **not built or run on QNX yet** |
 
 Nothing in Phase 1 may be presented as working until its output is captured from a real
 QNX 8.0 run under `docs/evidence/`.

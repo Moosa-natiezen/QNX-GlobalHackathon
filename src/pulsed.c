@@ -22,10 +22,26 @@
  *        GET  /               web/index.html, straight out of PULSE_UI_HTML
  *        GET  /api/snapshot   one JSON document incl. a fresh /proc scan
  *        GET  /api/events     text/event-stream, a JSON frame every 250 ms
- *        POST /api/stress     spawn pulse_stress (normal|burst|inversion)
+ *        POST /api/stress     spawn pulse_stress (normal|burst|inversion|crash)
  *      The resmgr loop and the HTTP threads never race: every shared counter is
  *      read through g_lock (pulse_view_capture, pulse_recent_copy, and the
  *      cached /proc census).
+ *
+ *   4. Attribute client deaths (Phase 2b). Every open of /dev/pulse gets an
+ *      extended OCB (pulse_client_ocb_t) holding ctp->info.pid and
+ *      ctp->info.scoid, i.e. exactly which process owns that connection. When
+ *      the client goes away - close(), exit(), or `slay` - the kernel destroys
+ *      the connection and the resource-manager library runs the close_ocb
+ *      callout for that OCB (QNX 8.0 Programmer's Guide, "Detecting client
+ *      termination"). A client that streamed telemetry but never sent
+ *      PULSE_EVT_CLIENT_EXIT is then booked as a crash: a synthesized
+ *      client_exit record carrying the dead pid and a ClockCycles() timestamp,
+ *      counted in client_crash, and visible in `cat /dev/pulse`, /api/snapshot
+ *      and the SSE stream. QNX calls the client-side mirror of that event
+ *      _PULSE_CODE_COIDDEATH (delivered to a client whose server connection
+ *      died, with the coid as the pulse value); the server side is the
+ *      disconnect the resmgr library turns into close_ocb, which is the hook
+ *      this file installs.
  *
  * Modes:
  *   pulsed               attach /dev/pulse, serve, and start the cockpit
@@ -177,6 +193,22 @@ typedef struct pulse_census {
     int                   valid;
 } pulse_census_t;
 
+/* One open of /dev/pulse (Phase 2b). The iofunc OCB must stay the first member:
+ * iofunc_close_ocb_default() and every io_funcs handler receive a RESMGR_OCB_T *
+ * that is really this struct, and the library frees it through the mount's
+ * ocb_free callout. The pid/scoid pair is what lets the close callout name the
+ * process whose connection the kernel just destroyed. */
+typedef struct pulse_client_ocb {
+    iofunc_ocb_t ocb;           /* first member: the framework casts to this */
+    int32_t      pid;           /* ctp->info.pid of the client process */
+    int32_t      tid;           /* ctp->info.tid at open */
+    int32_t      scoid;         /* ctp->info.scoid: this connection */
+    uint64_t     opened_cycles; /* ClockCycles() at open */
+    uint64_t     last_cycles;   /* last message or accepted record */
+    uint64_t     events;        /* DCMD_PULSE_EMIT records accepted */
+    int          clean_exit;    /* client sent PULSE_EVT_CLIENT_EXIT */
+} pulse_client_ocb_t;
+
 typedef struct pulse_server {
     uint64_t cycles_per_sec;
     uint64_t started_cycles;
@@ -193,12 +225,17 @@ typedef struct pulse_server {
     uint32_t recent_head;                  /* next slot to write */
     uint32_t recent_count;                 /* valid entries, saturates */
     uint64_t event_seq;                    /* last seq handed to recent_seq */
+    uint64_t client_crash;                 /* deaths attributed by close_ocb */
+    int32_t  last_crash_pid;               /* pid of the last attributed death */
+    uint64_t last_crash_cycles;            /* ClockCycles() when it was seen */
 } pulse_server_t;
 
 static pulse_server_t g_srv;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pulse_census_t g_census; /* last completed /proc pass, under g_lock */
 static iofunc_attr_t g_attr;    /* the handle handed to resmgr_attach() */
+static iofunc_funcs_t g_ocb_funcs; /* mount callouts: extended OCB alloc/free */
+static iofunc_mount_t g_mount;
 static int g_verbose;
 
 /* io_read renders into this; it is only used by the dispatch thread, and
@@ -484,8 +521,11 @@ static void pulse_note_latency(uint64_t latency_ns)
     g_srv.latency_count++;
 }
 
-/* Validate and take ownership of one submitted record. Returns an errno value. */
-static int pulse_accept_event(const void *data, size_t nbytes)
+/* Validate and take ownership of one submitted record. Returns an errno value.
+ * `cocb` is the connection the record arrived on (NULL when the caller has no
+ * OCB, e.g. --self-test): it is how a clean exit is remembered so the close
+ * callout does not report the same client twice. */
+static int pulse_accept_event(const void *data, size_t nbytes, pulse_client_ocb_t *cocb)
 {
     pulse_event_t ev;
 
@@ -500,6 +540,17 @@ static int pulse_accept_event(const void *data, size_t nbytes)
 
     /* The label is a fixed-width field, not a string: never trust its tail. */
     ev.label[PULSE_LABEL_MAX - 1u] = '\0';
+
+    /* Phase 2b bookkeeping: this connection is alive and streaming. If the
+     * client says goodbye itself, its death is already accounted for. The OCB
+     * is only ever touched by the dispatch thread, so no lock is needed. */
+    if (cocb != NULL) {
+        cocb->events++;
+        cocb->last_cycles = pulse_now_cycles();
+        if (ev.event_type == PULSE_EVT_CLIENT_EXIT) {
+            cocb->clean_exit = 1;
+        }
+    }
 
     /* One lock region for the whole update: a JSON reader must never observe
      * events_total bumped without the matching ring slot. */
@@ -542,6 +593,120 @@ static int pulse_accept_event(const void *data, size_t nbytes)
     return EOK;
 }
 
+/* --------------------------------------------------------------------------
+ * Client-death attribution (Phase 2b)
+ *
+ * QNX closes a dead client's connections for it: `slay pulse_stress` never runs
+ * the client's close(fd). The kernel destroys the connection anyway, and the
+ * resource-manager library answers that with the close_ocb callout for every
+ * OCB attached to it - "the resource manager's io_close_dup() and
+ * io_close_ocb() handlers, as well as the ocb_free() function, will be called
+ * if a client is terminated for any reason" (QNX 8.0 Programmer's Guide,
+ * "Detecting client termination"). That callout is this file's hook: the OCB
+ * remembers ctp->info.pid, so the death is attributed to an exact process even
+ * though the client never got to report anything.
+ * ------------------------------------------------------------------------ */
+
+/* Extended-OCB allocation. attr and the rest of iofunc_ocb_t are completed by
+ * iofunc_ocb_attach() once the framework gets the pointer back. */
+static IOFUNC_OCB_T *pulse_ocb_calloc(resmgr_context_t *ctp, IOFUNC_ATTR_T *attr)
+{
+    pulse_client_ocb_t *cocb = calloc(1, sizeof *cocb);
+
+    if (cocb == NULL) {
+        return NULL;
+    }
+
+    cocb->ocb.attr = attr;
+    if (ctp != NULL) {
+        cocb->pid = ctp->info.pid;
+        cocb->tid = ctp->info.tid;
+        cocb->scoid = ctp->info.scoid;
+    }
+    cocb->opened_cycles = pulse_now_cycles();
+    cocb->last_cycles = cocb->opened_cycles;
+
+    return &cocb->ocb;
+}
+
+/* Matched free. The extended OCB starts at offset 0, so the cast is exact. */
+static void pulse_ocb_free(IOFUNC_OCB_T *ocb)
+{
+    free(ocb);
+}
+
+/* Refresh the identity from the message being handled. ctp->info.scoid is "a
+ * unique server-side client process identifier, corresponding to a particular
+ * process ID", which is why the pair is stored and not just the pid: a client
+ * can reconnect, and a recycled pid must not inherit the old verdict. */
+static void pulse_ocb_touch(resmgr_context_t *ctp, RESMGR_OCB_T *ocb)
+{
+    pulse_client_ocb_t *cocb = (pulse_client_ocb_t *)ocb;
+
+    if (cocb == NULL) {
+        return;
+    }
+    if (ctp != NULL) {
+        if (ctp->info.pid > 0) {
+            cocb->pid = ctp->info.pid;
+        }
+        if (ctp->info.scoid > 0) {
+            cocb->scoid = ctp->info.scoid;
+        }
+    }
+    cocb->last_cycles = pulse_now_cycles();
+}
+
+/* Book one connection that ended without a clean shutdown marker. A `cat
+ * /dev/pulse` reader submits no telemetry, so it is not a crash: only a
+ * connection that streamed at least one record and then vanished is attributed.
+ * The record is a real pulse_event_t fed through pulse_accept_event(), so it
+ * increments the client_exit counter, lands in the ring /api/events streams,
+ * and shows up in `cat /dev/pulse` like any client-reported event. */
+static void pulse_note_disconnect(const pulse_client_ocb_t *cocb, const char *label)
+{
+    pulse_event_t ev;
+    uint64_t now;
+
+    if (cocb == NULL || cocb->pid <= 0 || cocb->events == 0u || cocb->clean_exit) {
+        return;
+    }
+
+    now = pulse_now_cycles();
+    memset(&ev, 0, sizeof ev);
+    ev.timestamp_cycles = now;
+    ev.pid = cocb->pid;
+    ev.priority = 0u;
+    ev.policy = PULSE_POLICY_OTHER;
+    ev.event_type = (uint16_t)PULSE_EVT_CLIENT_EXIT;
+    snprintf(ev.label, sizeof ev.label, "%s", label);
+
+    if (pulse_accept_event(&ev, sizeof ev, NULL) != EOK) {
+        return;
+    }
+
+    pthread_mutex_lock(&g_lock);
+    g_srv.client_crash++;
+    g_srv.last_crash_pid = cocb->pid;
+    g_srv.last_crash_cycles = now;
+    pthread_mutex_unlock(&g_lock);
+
+    if (g_verbose) {
+        fprintf(stderr, "pulsed: %s attributed to pid %d (scoid %d, %llu event(s))\n",
+                label, (int)cocb->pid, (int)cocb->scoid,
+                (unsigned long long)cocb->events);
+    }
+}
+
+/* The last reference to an OCB is gone: the client closed it, exited, or was
+ * killed. ctp->rcvid is 0 and ctp->msg is not valid here, so the OCB is the
+ * only witness of whose connection this was. */
+static int pulse_io_close_ocb(resmgr_context_t *ctp, void *reserved, RESMGR_OCB_T *ocb)
+{
+    pulse_note_disconnect((const pulse_client_ocb_t *)ocb, "coiddeath");
+    return iofunc_close_ocb_default(ctp, reserved, ocb);
+}
+
 /* A stable copy of the counters. Readers format or serialise from this, so the
  * lock is never held across a socket write or a printf. */
 typedef struct pulse_view {
@@ -552,6 +717,9 @@ typedef struct pulse_view {
     uint64_t latency_max_ns;
     uint64_t latency_sum_ns;
     uint32_t clients;
+    uint64_t client_crash;
+    int32_t  last_crash_pid;
+    uint64_t last_crash_cycles;
     uint64_t uptime_ns;
 } pulse_view_t;
 
@@ -565,6 +733,9 @@ static void pulse_view_capture(pulse_view_t *view)
     view->latency_max_ns = g_srv.latency_max_ns;
     view->latency_sum_ns = g_srv.latency_sum_ns;
     view->clients = g_srv.clients;
+    view->client_crash = g_srv.client_crash;
+    view->last_crash_pid = g_srv.last_crash_pid;
+    view->last_crash_cycles = g_srv.last_crash_cycles;
     view->uptime_ns = pulse_cycles_to_ns(pulse_now_cycles() - g_srv.started_cycles,
                                         g_srv.cycles_per_sec);
     pthread_mutex_unlock(&g_lock);
@@ -709,6 +880,22 @@ static void pulse_format_summary(char *buf, size_t len, size_t *used)
                   (unsigned long long)view.event_count[PULSE_EVT_PRIO_INVERSION],
                   (unsigned long long)view.event_count[PULSE_EVT_CLIENT_EXIT]);
     pulse_appendf(buf, len, used, "  clients   : %u distinct pid\n", (unsigned)view.clients);
+
+    if (view.client_crash > 0u) {
+        char crash_age[32];
+        uint64_t since = (view.last_crash_cycles > g_srv.started_cycles)
+                             ? view.last_crash_cycles - g_srv.started_cycles
+                             : 0u;
+
+        pulse_format_latency(crash_age, sizeof crash_age,
+                             pulse_cycles_to_ns(since, g_srv.cycles_per_sec));
+        pulse_appendf(buf, len, used,
+                      "  coiddeath : %llu crash(es) attributed, last pid %d %s after start\n",
+                      (unsigned long long)view.client_crash,
+                      (int)view.last_crash_pid, crash_age);
+    } else {
+        pulse_appendf(buf, len, used, "  coiddeath : none attributed\n");
+    }
     pulse_appendf(buf, len, used, "  latency   : min %s  mean %s  max %s  (%llu samples)\n",
                   lat_min, lat_mean, lat_max,
                   (unsigned long long)view.latency_count);
@@ -755,6 +942,8 @@ static int pulse_io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *oc
         return ENOSYS;
     }
 
+    pulse_ocb_touch(ctp, ocb);
+
     pulse_format_summary(g_text, sizeof g_text, &used);
     off = (iocb->offset > 0) ? (size_t)iocb->offset : 0u;
 
@@ -792,7 +981,9 @@ static int pulse_io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
 
     switch (msg->i.dcmd) {
     case DCMD_PULSE_EMIT:
-        status = pulse_accept_event(_DEVCTL_DATA(msg->i), msg->i.nbytes);
+        pulse_ocb_touch(ctp, ocb);
+        status = pulse_accept_event(_DEVCTL_DATA(msg->i), msg->i.nbytes,
+                                    (pulse_client_ocb_t *)ocb);
         break;
 
     case DCMD_PULSE_SNAPSHOT:
@@ -1212,12 +1403,19 @@ static void pulse_json_snapshot(char *buf, size_t len, int force_scan, size_t *o
     pulse_json_add(&json,
                    "\"events\":{\"heartbeat\":%llu,\"ipc_latency\":%llu,"
                    "\"deadline_miss\":%llu,\"prio_inversion\":%llu,"
-                   "\"client_exit\":%llu},",
+                   "\"client_exit\":%llu,\"client_crash\":%llu},",
                    (unsigned long long)view.event_count[PULSE_EVT_HEARTBEAT],
                    (unsigned long long)view.event_count[PULSE_EVT_IPC_LATENCY],
                    (unsigned long long)view.event_count[PULSE_EVT_DEADLINE_MISS],
                    (unsigned long long)view.event_count[PULSE_EVT_PRIO_INVERSION],
-                   (unsigned long long)view.event_count[PULSE_EVT_CLIENT_EXIT]);
+                   (unsigned long long)view.event_count[PULSE_EVT_CLIENT_EXIT],
+                   (unsigned long long)view.client_crash);
+
+    /* Phase 2b: who the kernel said died, and when it said so. */
+    pulse_json_add(&json,
+                   "\"attribution\":{\"last_crash_pid\":%d,\"last_crash_cycles\":%llu},",
+                   (int)view.last_crash_pid,
+                   (unsigned long long)view.last_crash_cycles);
 
     pulse_json_add(&json, "\"top\":[");
     for (i = 0; i < census.top_count; i++) {
@@ -1240,14 +1438,15 @@ static void pulse_json_snapshot(char *buf, size_t len, int force_scan, size_t *o
         pulse_json_add(&json,
                        "%s{\"seq\":%llu,\"type\":\"%s\",\"id\":%u,\"pid\":%d,"
                        "\"tid\":%d,\"priority\":%u,\"policy\":\"%s\","
-                       "\"latency_ns\":%llu,\"label\":",
+                       "\"latency_ns\":%llu,\"cycles\":%llu,\"label\":",
                        (i == 0u) ? "" : ",",
                        (unsigned long long)seq[i],
                        pulse_event_type_name(ev->event_type),
                        (unsigned)ev->event_type,
                        (int)ev->pid, (int)ev->tid, (unsigned)ev->priority,
                        pulse_policy_name(ev->policy),
-                       (unsigned long long)ev->latency_ns);
+                       (unsigned long long)ev->latency_ns,
+                       (unsigned long long)ev->timestamp_cycles);
         pulse_json_add_string(&json, ev->label);
         pulse_json_add(&json, "}");
     }
@@ -1335,9 +1534,10 @@ static void pulse_http_events(int fd)
     free(body);
 }
 
-/* POST /api/stress?mode=normal|burst|inversion[&iterations=N][&period_us=N]
- * [&priority=N] -- spawn the sibling pulse_stress so the browser can drive real
- * SCHED_FIFO workload inside the guest. */
+/* POST /api/stress?mode=normal|burst|inversion|crash[&iterations=N]
+ * [&period_us=N][&priority=N] -- spawn the sibling pulse_stress so the browser
+ * can drive real SCHED_FIFO workload inside the guest, or (mode=crash) kill a
+ * client mid-stream so Phase 2b attribution has something to report. */
 static void pulse_http_stress(int fd, const pulse_http_request_t *req)
 {
     static char *const child_env[] = { (char *)"PATH=/usr/bin:/bin", NULL };
@@ -1358,10 +1558,10 @@ static void pulse_http_stress(int fd, const pulse_http_request_t *req)
         snprintf(mode, sizeof mode, "normal");
     }
     if (strcmp(mode, "normal") != 0 && strcmp(mode, "burst") != 0
-        && strcmp(mode, "inversion") != 0) {
+        && strcmp(mode, "inversion") != 0 && strcmp(mode, "crash") != 0) {
         pulse_json_init(&json, body, sizeof body);
         pulse_json_add(&json, "{\"started\":false,\"error\":");
-        pulse_json_add_string(&json, "mode must be normal, burst or inversion");
+        pulse_json_add_string(&json, "mode must be normal, burst, inversion or crash");
         pulse_json_add(&json, "}");
         (void)pulse_http_send_body(fd, 400, "Bad Request", "application/json",
                                    NULL, body, json.used);
@@ -1693,12 +1893,26 @@ static int pulse_serve(int once, int http_enabled, int http_port)
     rattr.nparts_max = 1;
     rattr.msg_max_size = 2048;
 
-    /* Start from the iofunc defaults, then take over read and devctl. */
+    /* Start from the iofunc defaults, then take over read, devctl and the OCB
+     * close callout. */
     iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &connect_funcs,
                      _RESMGR_IO_NFUNCS, &io_funcs);
     iofunc_attr_init(&g_attr, S_IFCHR | 0666, NULL, NULL);
     io_funcs.read = pulse_io_read;
     io_funcs.devctl = pulse_io_devctl;
+    io_funcs.close_ocb = pulse_io_close_ocb;
+
+    /* Phase 2b: one extended OCB per connection. The mount callouts are the
+     * documented way to replace iofunc_ocb_calloc()/iofunc_ocb_free(), and they
+     * must be supplied as a matched pair. */
+    memset(&g_ocb_funcs, 0, sizeof g_ocb_funcs);
+    g_ocb_funcs.nfuncs = _IOFUNC_NFUNCS;
+    g_ocb_funcs.ocb_calloc = pulse_ocb_calloc;
+    g_ocb_funcs.ocb_free = pulse_ocb_free;
+
+    memset(&g_mount, 0, sizeof g_mount);
+    g_mount.funcs = &g_ocb_funcs;
+    g_attr.mount = &g_mount;
 
     id = resmgr_attach(dpp, &rattr, PULSE_DEV_PATH, _FTYPE_ANY, 0,
                        &connect_funcs, &io_funcs, &g_attr);
@@ -1875,6 +2089,52 @@ static int pulse_check_pulse(void)
     return failures;
 }
 
+/* Phase 2b accounting. A connection that streamed telemetry and then vanished
+ * without a clean exit must be booked as a crash against its pid; a client that
+ * said goodbye itself, and a reader that never submitted anything, must not.
+ * This drives the same pulse_note_disconnect() the close_ocb callout uses - the
+ * kernel disconnect itself needs a second process, which --self-test has not. */
+static int pulse_check_coiddeath(void)
+{
+    pulse_client_ocb_t dead;
+    uint64_t crashes = g_srv.client_crash;
+    uint64_t exits = g_srv.event_count[PULSE_EVT_CLIENT_EXIT];
+    uint64_t total = g_srv.events_total;
+
+    memset(&dead, 0, sizeof dead);
+    dead.pid = getpid();
+    dead.scoid = 1;
+    dead.events = 3u;
+
+    pulse_note_disconnect(&dead, "coiddeath-selftest");
+    if (g_srv.client_crash != crashes + 1u
+        || g_srv.event_count[PULSE_EVT_CLIENT_EXIT] != exits + 1u
+        || g_srv.events_total != total + 1u
+        || g_srv.last_crash_pid != getpid()) {
+        printf("  coiddeath : FAILED (a vanished telemetry client was not attributed)\n");
+        return 1;
+    }
+
+    dead.clean_exit = 1;
+    pulse_note_disconnect(&dead, "coiddeath-selftest");
+    if (g_srv.client_crash != crashes + 1u) {
+        printf("  coiddeath : FAILED (a clean exit was attributed as a crash)\n");
+        return 1;
+    }
+
+    dead.clean_exit = 0;
+    dead.events = 0u;
+    pulse_note_disconnect(&dead, "coiddeath-selftest");
+    if (g_srv.client_crash != crashes + 1u) {
+        printf("  coiddeath : FAILED (a read-only reader was attributed)\n");
+        return 1;
+    }
+
+    printf("  coiddeath : pid %d attributed; clean exit and read-only reader ignored\n",
+           (int)getpid());
+    return 0;
+}
+
 static int pulse_self_test(void)
 {
     pulse_event_t ev;
@@ -1899,7 +2159,7 @@ static int pulse_self_test(void)
     ev.event_type = (uint16_t)PULSE_EVT_IPC_LATENCY;
     strncpy(ev.label, "selftest", sizeof ev.label - 1u);
 
-    if (pulse_accept_event(&ev, sizeof ev) != EOK) {
+    if (pulse_accept_event(&ev, sizeof ev, NULL) != EOK) {
         printf("  accounting: FAILED (event rejected)\n");
         failures++;
     } else {
@@ -1908,6 +2168,8 @@ static int pulse_self_test(void)
                (unsigned long long)g_srv.latency_min_ns,
                (unsigned long long)g_srv.latency_max_ns);
     }
+
+    failures += pulse_check_coiddeath();
 
     printf("\nRESULT: %s\n",
            failures == 0 ? "OK -- /proc, ClockCycles and pulse paths work"

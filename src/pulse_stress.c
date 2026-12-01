@@ -21,7 +21,7 @@
  * an IPC from inside the measured loop would perturb the very jitter being
  * measured.
  *
- * Three modes (--mode):
+ * Four modes (--mode):
  *   normal     the measurement run above, one jitter sample per period
  *   burst      the same run at a short period with SCHED_FIFO spinners one
  *              priority below the measured thread, so the CPU is not idle
@@ -31,6 +31,11 @@
  *              it waits for the lock. The wait is reported as
  *              PULSE_EVT_PRIO_INVERSION. PRIO_NONE is deliberate: with
  *              inheritance there would be no inversion left to measure.
+ *   crash      heartbeat plus a few real latency samples, then raise(SIGKILL)
+ *              while the /dev/pulse fd is still open: no close(), no
+ *              PULSE_EVT_CLIENT_EXIT. The kernel destroys the connection and
+ *              pulsed attributes the death to this pid (Phase 2b), which is the
+ *              fault-isolation demo `slay` cannot script by itself.
  *
  * Build (QNX cross-compile only):
  *   source scripts/verify-env.sh
@@ -51,6 +56,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +79,7 @@
 #define PULSE_MODE_NORMAL    0
 #define PULSE_MODE_BURST     1
 #define PULSE_MODE_INVERSION 2
+#define PULSE_MODE_CRASH     3
 
 /* Priority inversion scenario: LOW < MEDIUM < HIGH, so only the medium spinner
  * can keep the low-priority mutex holder off the CPU while HIGH waits. */
@@ -459,17 +466,87 @@ static int pulse_run_inversion(int fd)
     return (failures == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+/* --mode crash: the Phase 2b demo. Emit a heartbeat and a few real latency
+ * samples, then kill this process with SIGKILL while the /dev/pulse fd is still
+ * open. Nothing here closes the fd or reports PULSE_EVT_CLIENT_EXIT, so the only
+ * way pulsed can learn about the death is the connection teardown QNX performs
+ * on its behalf. */
+static int pulse_run_crash(int fd, uint32_t iterations, uint32_t period_us)
+{
+    uint64_t period_ns = (uint64_t)period_us * 1000u;
+    uint64_t cycles_per_sec = (uint64_t)SYSPAGE_ENTRY(qtime)->cycles_per_sec;
+    uint64_t period_cycles;
+    uint64_t start;
+    struct timespec next;
+    uint32_t i;
+
+    if (cycles_per_sec == 0u) {
+        fprintf(stderr, "pulse_stress: SYSPAGE_ENTRY(qtime)->cycles_per_sec is 0\n");
+        return EXIT_FAILURE;
+    }
+    if (iterations > 1000u) {
+        iterations = 1000u; /* a demo, not a benchmark */
+    }
+    period_cycles = (cycles_per_sec * (uint64_t)period_us + 999999u) / 1000000u;
+
+    printf("  scenario  : simulated crash, %u sample(s) at %u us, then SIGKILL\n",
+           (unsigned)iterations, (unsigned)period_us);
+    fflush(stdout);
+
+    if (pulse_emit(fd, PULSE_EVT_HEARTBEAT, 0u, "crash-demo") != 0) {
+        return EXIT_FAILURE;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    start = (uint64_t)ClockCycles();
+
+    for (i = 0; i < iterations; i++) {
+        uint64_t observed;
+        uint64_t expected;
+        int64_t delta;
+        char label[PULSE_LABEL_MAX];
+
+        next.tv_nsec += (long)(period_ns % PULSE_NS_PER_SEC);
+        next.tv_sec += (time_t)(period_ns / PULSE_NS_PER_SEC);
+        while (next.tv_nsec >= 1000000000L) {
+            next.tv_nsec -= 1000000000L;
+            next.tv_sec += 1;
+        }
+        if (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) != 0) {
+            break;
+        }
+
+        observed = (uint64_t)ClockCycles();
+        expected = start + period_cycles * (uint64_t)(i + 1u);
+        delta = (int64_t)(observed - expected);
+        snprintf(label, sizeof label, "pre-crash-%u", (unsigned)i);
+        (void)pulse_emit(fd, PULSE_EVT_IPC_LATENCY,
+                         (uint64_t)((delta >= 0) ? delta : -delta), label);
+    }
+
+    printf("  crash     : raising SIGKILL against pid %d with %s still open\n",
+           (int)getpid(), PULSE_DEV_PATH);
+    fflush(stdout);
+
+    /* Nothing below runs normally: SIGKILL cannot be caught, blocked or ignored,
+     * and this process never closes fd. */
+    (void)raise(SIGKILL);
+    abort(); /* defensive: only reached if SIGKILL delivery itself failed */
+
+    return EXIT_FAILURE;
+}
+
 /* --------------------------------------------------------------------------
  * Entry point
  * ------------------------------------------------------------------------ */
 
 static void pulse_stress_usage(void)
 {
-    printf("usage: pulse_stress [--mode normal|burst|inversion] [--iterations N]\n"
+    printf("usage: pulse_stress [--mode normal|burst|inversion|crash] [--iterations N]\n"
            "                    [--period-us N] [--deadline-us N] [--priority N]\n"
            "                    [--policy fifo|rr] [--dev PATH] [-v|--help]\n"
            "\n"
-           "  --mode M         normal (default), burst, or inversion\n"
+           "  --mode M         normal (default), burst, inversion, or crash\n"
            "  --iterations N   wake-ups to measure   (default 200, burst 1500)\n"
            "  --period-us N    requested period, microseconds (default 1000,\n"
            "                   burst 250)\n"
@@ -559,6 +636,8 @@ int main(int argc, char **argv)
                 g_mode = PULSE_MODE_BURST;
             } else if (strcmp(argv[i], "inversion") == 0) {
                 g_mode = PULSE_MODE_INVERSION;
+            } else if (strcmp(argv[i], "crash") == 0) {
+                g_mode = PULSE_MODE_CRASH;
             } else {
                 fprintf(stderr, "pulse_stress: unknown mode: %s\n", argv[i]);
                 return 2;
@@ -589,6 +668,17 @@ int main(int argc, char **argv)
         }
         if (!priority_set) {
             priority = 25;
+        }
+    }
+
+    /* Crash is a demo of the death path, not a load test: a handful of samples
+     * is enough to prove the client was streaming before it was killed. */
+    if (g_mode == PULSE_MODE_CRASH) {
+        if (!iterations_set) {
+            iterations = 5u;
+        }
+        if (!period_set) {
+            period_us = 1000u;
         }
     }
 
@@ -627,6 +717,14 @@ int main(int argc, char **argv)
     /* Inversion mode is its own scenario; it does not run the jitter loop. */
     if (g_mode == PULSE_MODE_INVERSION) {
         rc = pulse_run_inversion(fd);
+        close(fd);
+        free(run.jitter_ns);
+        return rc;
+    }
+
+    /* Crash mode never returns: SIGKILL ends the process with fd still open. */
+    if (g_mode == PULSE_MODE_CRASH) {
+        rc = pulse_run_crash(fd, iterations, period_us);
         close(fd);
         free(run.jitter_ns);
         return rc;

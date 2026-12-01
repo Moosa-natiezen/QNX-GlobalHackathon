@@ -240,6 +240,7 @@ footer{margin-top:16px;display:flex;justify-content:space-between;gap:12px;flex-
         <span class="chip">hb <b id="kpi-hb">0</b></span>
         <span class="chip">ipc <b id="kpi-ipc">0</b></span>
         <span class="chip">exit <b id="kpi-exit">0</b></span>
+        <span class="chip miss">crash <b id="kpi-crash">0</b></span>
         <span class="chip"><b id="kpi-clients">0</b> clients</span>
       </div>
     </article>
@@ -295,12 +296,13 @@ footer{margin-top:16px;display:flex;justify-content:space-between;gap:12px;flex-
   <section class="card controls">
     <div class="lead">
       <h2>Fault &amp; Workload Injection</h2>
-      <p>spawns /data/home/root/pulse_stress inside the guest &rarr; real SCHED_FIFO events on /dev/pulse</p>
+      <p>spawns /data/home/root/pulse_stress inside the guest &rarr; real SCHED_FIFO events on /dev/pulse; the crash button kills a client mid-stream</p>
     </div>
     <div class="buttons">
       <button id="btn-jitter" class="primary" data-mode="normal">Run 1 kHz jitter test</button>
       <button id="btn-burst" class="warn" data-mode="burst">Trigger burst load</button>
       <button id="btn-inversion" class="danger" data-mode="inversion">Simulate priority inversion</button>
+      <button id="btn-crash" class="danger" data-mode="crash">Simulate client crash (COIDDEATH)</button>
     </div>
     <div class="action" id="action"></div>
   </section>
@@ -485,6 +487,7 @@ footer{margin-top:16px;display:flex;justify-content:space-between;gap:12px;flex-
     $('kpi-hb').textContent = num(ev.heartbeat);
     $('kpi-ipc').textContent = num(ev.ipc_latency);
     $('kpi-exit').textContent = num(ev.client_exit);
+    $('kpi-crash').textContent = num(ev.client_crash);
     $('kpi-clients').textContent = num(snap.clients);
   }
 
@@ -540,6 +543,19 @@ footer{margin-top:16px;display:flex;justify-content:space-between;gap:12px;flex-
     var lat = snap.latency || {};
     var p = snap.proc || {};
     var items = [];
+
+    if (ev.client_crash > 0) {
+      var deadPid = (snap.attribution && snap.attribution.last_crash_pid) || 0;
+      items.push({
+        level: 'bad', tag: 'COIDDEATH', sev: num(ev.client_crash) + ' CRASH',
+        body: 'A client died with its /dev/pulse connection still open - killed with slay or SIGKILL - ' +
+              'so the kernel tore the connection down. pulsed attributed the death to pid ' +
+              num(deadPid) + ' even though the process never reported a clean client_exit.',
+        fix: 'Fault isolation worked: the resource manager freed the dead connection, kept serving ' +
+             '/dev/pulse and named the exact process. Confirm it is gone with pidin | grep ' +
+             num(deadPid) + ' (no rows expected), then run another workload.'
+      });
+    }
 
     if (!snap.events_total) {
       items.push({
