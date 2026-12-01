@@ -66,6 +66,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Fail fast if this is ever compiled by a host toolchain: a glibc binary is
@@ -825,6 +826,12 @@ static int pulse_io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T
  * the shared telemetry through g_lock (pulse_view_capture / pulse_recent_copy /
  * pulse_census_refresh) and never formats while holding it, so a slow browser
  * cannot stall the resmgr dispatch loop and the two never race.
+ *
+ * Every response is one HTTP/1.1 frame: "HTTP/1.1 <status> <reason>\r\n", then
+ * CRLF-terminated headers, then a blank line, then a body whose length matches
+ * Content-Length. Head and body are queued in a single write and the socket is
+ * closed gracefully, so a client never receives a body without the status line
+ * that makes it HTTP.
  * ------------------------------------------------------------------------ */
 
 static const char *pulse_sched_name(uint32_t policy)
@@ -836,50 +843,124 @@ static const char *pulse_sched_name(uint32_t policy)
     }
 }
 
+/* Queue every byte of one write on `fd`. A blocking socket normally takes the
+ * whole buffer in a single send(), but io-sock may accept a short count - or
+ * report a transient ENOBUFS while the peer window is closed - so a short write
+ * is never treated as an error: the loop only gives up after ~1 s without
+ * progress, and only an EPIPE/ECONNRESET ends it immediately. */
 static int pulse_http_send_all(int fd, const char *data, size_t len)
 {
     size_t sent = 0u;
+    int stalls = 0;
 
     while (sent < len) {
         ssize_t n = send(fd, data + sent, len - sent, 0);
 
         if (n > 0) {
             sent += (size_t)n;
+            stalls = 0;
             continue;
         }
-        if (n == -1 && errno == EINTR) {
+        if (n < 0 && errno == EINTR) {
             continue;
+        }
+        if (n == 0
+            || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS))) {
+            if (stalls++ < 1000) {
+                delay(1); /* transient: wait for the peer to drain */
+                continue;
+            }
         }
         return -1; /* EPIPE/ECONNRESET: the browser went away */
     }
     return 0;
 }
 
-static int pulse_http_send_body(int fd, int status, const char *reason,
-                                const char *content_type, const char *body, size_t len)
+/* RFC 7231 IMF-fixdate from tm fields, never strftime, so the cockpit cannot
+ * emit a locale-specific (or non-ASCII) date. */
+static void pulse_http_date(char *out, size_t len)
 {
-    char head[320];
+    static const char *const weekdays[7] = {
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
+    };
+    static const char *const months[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    time_t now = time(NULL);
+    struct tm tmv;
+
+    memset(&tmv, 0, sizeof tmv);
+    if (now == (time_t)-1 || gmtime_r(&now, &tmv) == NULL
+        || tmv.tm_wday < 0 || tmv.tm_wday > 6
+        || tmv.tm_mon < 0 || tmv.tm_mon > 11) {
+        snprintf(out, len, "%s", "Thu, 01 Jan 1970 00:00:00 GMT");
+        return;
+    }
+
+    snprintf(out, len, "%s, %02d %s %04d %02d:%02d:%02d GMT",
+             weekdays[tmv.tm_wday], tmv.tm_mday, months[tmv.tm_mon],
+             tmv.tm_year + 1900, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+}
+
+/* Head and body leave in ONE write. That is what keeps the response framing
+ * valid no matter what the stack does with small segments: a client that is
+ * handed the body without its status line reports exactly
+ * "Received HTTP/0.9 when not allowed" (curl) or ERR_INVALID_HTTP_RESPONSE
+ * (Chrome). Only an allocation failure falls back to two writes. */
+static int pulse_http_send_response(int fd, const char *head, size_t head_len,
+                                    const char *body, size_t body_len)
+{
+    char *frame;
+    int rc;
+
+    if (body_len == 0u) {
+        return pulse_http_send_all(fd, head, head_len);
+    }
+
+    frame = (char *)malloc(head_len + body_len);
+    if (frame == NULL) {
+        if (pulse_http_send_all(fd, head, head_len) != 0) {
+            return -1;
+        }
+        return pulse_http_send_all(fd, body, body_len);
+    }
+
+    memcpy(frame, head, head_len);
+    memcpy(frame + head_len, body, body_len);
+    rc = pulse_http_send_all(fd, frame, head_len + body_len);
+    free(frame);
+    return rc;
+}
+
+/* status line + CRLF headers + CRLF + body. `extra`, when not NULL, is pasted
+ * verbatim into the header block and must end in CRLF (e.g. "Allow: GET\r\n"). */
+static int pulse_http_send_body(int fd, int status, const char *reason,
+                                const char *content_type, const char *extra,
+                                const char *body, size_t len)
+{
+    char head[512];
+    char date[40];
     int n;
+
+    pulse_http_date(date, sizeof date);
 
     n = snprintf(head, sizeof head,
                  "HTTP/1.1 %d %s\r\n"
                  "Server: QNX-Pulse\r\n"
+                 "Date: %s\r\n"
                  "Content-Type: %s\r\n"
-                 "Content-Length: %u\r\n"
+                 "Content-Length: %llu\r\n"
+                 "%s"
                  "Cache-Control: no-store\r\n"
                  "Connection: close\r\n"
                  "\r\n",
-                 status, reason, content_type, (unsigned)len);
+                 status, reason, date, content_type,
+                 (unsigned long long)len, (extra != NULL) ? extra : "");
     if (n <= 0 || (size_t)n >= sizeof head) {
         return -1;
     }
-    if (pulse_http_send_all(fd, head, (size_t)n) != 0) {
-        return -1;
-    }
-    if (len == 0u) {
-        return 0;
-    }
-    return pulse_http_send_all(fd, body, len);
+    return pulse_http_send_response(fd, head, (size_t)n, body, len);
 }
 
 typedef struct pulse_http_request {
@@ -1193,12 +1274,12 @@ static void pulse_http_snapshot(int fd, int force_scan)
     if (body == NULL) {
         static const char oom[] = "{\"error\":\"out of memory\"}";
         (void)pulse_http_send_body(fd, 503, "Service Unavailable", "application/json",
-                                   oom, sizeof oom - 1u);
+                                   NULL, oom, sizeof oom - 1u);
         return;
     }
 
     pulse_json_snapshot(body, PULSE_HTTP_JSON_MAX, force_scan, &len);
-    (void)pulse_http_send_body(fd, 200, "OK", "application/json", body, len);
+    (void)pulse_http_send_body(fd, 200, "OK", "application/json", NULL, body, len);
     free(body);
 }
 
@@ -1206,21 +1287,35 @@ static void pulse_http_snapshot(int fd, int force_scan)
  * browser navigates away; SIGPIPE is ignored so that is a normal return. */
 static void pulse_http_events(int fd)
 {
-    static const char head[] =
-        "HTTP/1.1 200 OK\r\n"
-        "Server: QNX-Pulse\r\n"
-        "Content-Type: text/event-stream; charset=utf-8\r\n"
-        "Cache-Control: no-store\r\n"
-        "Connection: close\r\n"
-        "X-Accel-Buffering: no\r\n"
-        "\r\n"
-        "retry: 1000\n\n";
-    char *body = (char *)malloc(PULSE_HTTP_JSON_MAX);
+    char head[320];
+    char date[40];
+    char *body;
+    int n;
 
-    if (pulse_http_send_all(fd, head, sizeof head - 1u) != 0) {
-        free(body);
+    /* No Content-Length: an event stream is close-delimited, which is legal
+     * HTTP/1.1 because Connection: close says so. Header lines are CRLF; the
+     * event-stream payload that follows uses LF, as that format requires. */
+    pulse_http_date(date, sizeof date);
+    n = snprintf(head, sizeof head,
+                 "HTTP/1.1 200 OK\r\n"
+                 "Server: QNX-Pulse\r\n"
+                 "Date: %s\r\n"
+                 "Content-Type: text/event-stream; charset=utf-8\r\n"
+                 "Cache-Control: no-store\r\n"
+                 "Connection: close\r\n"
+                 "X-Accel-Buffering: no\r\n"
+                 "\r\n",
+                 date);
+    if (n <= 0 || (size_t)n >= sizeof head) {
         return;
     }
+    if (pulse_http_send_all(fd, head, (size_t)n) != 0
+        || pulse_http_send_all(fd, "retry: 1000\n\n",
+                               sizeof "retry: 1000\n\n" - 1u) != 0) {
+        return;
+    }
+
+    body = (char *)malloc(PULSE_HTTP_JSON_MAX);
     if (body == NULL) {
         return;
     }
@@ -1269,7 +1364,7 @@ static void pulse_http_stress(int fd, const pulse_http_request_t *req)
         pulse_json_add_string(&json, "mode must be normal, burst or inversion");
         pulse_json_add(&json, "}");
         (void)pulse_http_send_body(fd, 400, "Bad Request", "application/json",
-                                   body, json.used);
+                                   NULL, body, json.used);
         return;
     }
 
@@ -1279,7 +1374,7 @@ static void pulse_http_stress(int fd, const pulse_http_request_t *req)
         pulse_json_add_string(&json, "pulse_stress path is unresolved");
         pulse_json_add(&json, "}");
         (void)pulse_http_send_body(fd, 500, "Internal Server Error", "application/json",
-                                   body, json.used);
+                                   NULL, body, json.used);
         return;
     }
 
@@ -1307,7 +1402,7 @@ static void pulse_http_stress(int fd, const pulse_http_request_t *req)
         pulse_json_add_string(&json, strerror(status));
         pulse_json_add(&json, "}");
         (void)pulse_http_send_body(fd, 500, "Internal Server Error", "application/json",
-                                   body, json.used);
+                                   NULL, body, json.used);
         return;
     }
 
@@ -1329,7 +1424,7 @@ static void pulse_http_stress(int fd, const pulse_http_request_t *req)
         pulse_json_add_string(&json, strerror(rc));
         pulse_json_add(&json, "}");
         (void)pulse_http_send_body(fd, 500, "Internal Server Error", "application/json",
-                                   body, json.used);
+                                   NULL, body, json.used);
         return;
     }
 
@@ -1344,7 +1439,56 @@ static void pulse_http_stress(int fd, const pulse_http_request_t *req)
                 g_stress_path, mode, (int)pid);
     }
 
-    (void)pulse_http_send_body(fd, 202, "Accepted", "application/json", body, json.used);
+    (void)pulse_http_send_body(fd, 202, "Accepted", "application/json", NULL,
+                               body, json.used);
+}
+
+static int pulse_http_path_known(const char *path)
+{
+    return strcmp(path, "/") == 0
+        || strcmp(path, "/index.html") == 0
+        || strcmp(path, "/api/snapshot") == 0
+        || strcmp(path, "/api/events") == 0
+        || strcmp(path, "/api/stress") == 0;
+}
+
+/* Half-close, drain, close. shutdown(SHUT_RDWR) is abortive on a BSD-derived
+ * stack such as io-sock whenever inbound bytes are still queued - a POST body is
+ * one, because no route reads it - and the RST that follows can discard a
+ * response the client has not read yet. That is one way a valid status line goes
+ * missing while the body still arrives, which the client reports as HTTP/0.9.
+ * SHUT_WR flushes our side and sends FIN; the short drain absorbs what the peer
+ * already sent, so close() has no unread data left to reset the connection for. */
+static void pulse_http_close(int fd)
+{
+    char scratch[256];
+    int i;
+
+    (void)shutdown(fd, SHUT_WR);
+
+#ifdef SO_RCVTIMEO
+    {
+        struct timeval quick;
+
+        quick.tv_sec = 0;
+        quick.tv_usec = 200000; /* 200 ms: drain, never block on a dead peer */
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &quick, sizeof quick);
+    }
+#endif
+
+    for (i = 0; i < 16; i++) {
+        ssize_t n = recv(fd, scratch, sizeof scratch, 0);
+
+        if (n > 0) {
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+
+    close(fd);
 }
 
 static void *pulse_http_client(void *arg)
@@ -1356,24 +1500,33 @@ static void *pulse_http_client(void *arg)
 
     if (pulse_http_read_request(fd, &req) != 0) {
         (void)pulse_http_send_body(fd, 400, "Bad Request", "text/plain; charset=utf-8",
-                                   malformed, sizeof malformed - 1u);
+                                   NULL, malformed, sizeof malformed - 1u);
     } else if (strcmp(req.method, "GET") == 0
                && (strcmp(req.path, "/") == 0 || strcmp(req.path, "/index.html") == 0)) {
         (void)pulse_http_send_body(fd, 200, "OK", "text/html; charset=utf-8",
-                                   (const char *)PULSE_UI_HTML, PULSE_UI_HTML_LEN);
+                                   NULL, (const char *)PULSE_UI_HTML, PULSE_UI_HTML_LEN);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/snapshot") == 0) {
         pulse_http_snapshot(fd, 1);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/events") == 0) {
         pulse_http_events(fd);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/stress") == 0) {
         pulse_http_stress(fd, &req);
+    } else if (pulse_http_path_known(req.path)) {
+        /* Right path, wrong verb: say which verb it takes rather than calling a
+         * live endpoint "not found". */
+        static const char not_allowed[] = "{\"error\":\"method not allowed\"}";
+        const char *allow = (strcmp(req.path, "/api/stress") == 0) ? "POST" : "GET";
+        char extra[24];
+
+        snprintf(extra, sizeof extra, "Allow: %s\r\n", allow);
+        (void)pulse_http_send_body(fd, 405, "Method Not Allowed", "application/json",
+                                   extra, not_allowed, sizeof not_allowed - 1u);
     } else {
         (void)pulse_http_send_body(fd, 404, "Not Found", "application/json",
-                                   not_found, sizeof not_found - 1u);
+                                   NULL, not_found, sizeof not_found - 1u);
     }
 
-    shutdown(fd, SHUT_RDWR);
-    close(fd);
+    pulse_http_close(fd);
     return NULL;
 }
 
