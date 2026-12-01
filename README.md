@@ -176,14 +176,20 @@ The cockpit is embedded, never fetched: before compiling `pulsed`, `make` runs
 compiles `pulsed` with `-Ibuild -lsocket`. Python 3 is a **build-host** convenience only;
 nothing Python-related runs on QNX. `make` probes `py -3`, `python3` and `python` with a
 trivial import before using one, so the non-executable Microsoft Store `python3` stub on
-Windows is skipped instead of failing the build (override with `make PYTHON=...`). With no
-working interpreter under a POSIX shell, an inline **pure POSIX `sh`** recipe writes the
-same header, so `make` still produces a buildable `pulsed`. It uses `xxd` or `hexdump`
-when one is installed and otherwise a `dd` + shell-`printf` byte loop, so it needs no
-`od`, `wc`, `awk`, `cmp` or `python` at all — the `/usr/bin/sh` bundled with a Windows QNX
-toolchain has no `awk`/`wc`/`cmp` and its `od` rejects GNU `-An -v -tx1` — and the length comes
-from C's `sizeof(PULSE_UI_HTML) - 1u`, not a build-time counter. The generated header is
-build output: it is git-ignored and regenerated on every change to the HTML.
+Windows is skipped instead of failing the build (override with `make PYTHON=...`).
+
+With no working interpreter, `make` writes the header with a tiny **C99 helper**
+(`scripts/gen_ui_asset.c`, only `<stdio.h>` and `<stdlib.h>`) that it compiles with the
+first host compiler it finds — `gcc`, then `cc`, then `clang` (`make HOST_CC=...`
+overrides; `make PYTHON=` forces this path). That path needs no `python`, `od`, `wc`,
+`awk`, `cmp` or `dd` at all, which matters because the `/usr/bin/sh` bundled with a
+Windows QNX toolchain ships none of them and its `od` rejects GNU `-An -v -tx1`. On a
+Windows host without a C compiler, `scripts/gen_ui_asset.ps1` does the same job in
+PowerShell via `[System.IO.File]::ReadAllBytes`. Both fallbacks emit the same byte list
+and the same declared length as the Python generator — `PULSE_UI_HTML_LEN` is C's
+`sizeof(PULSE_UI_HTML) - 1u`, so nothing counts bytes at build time — and differ only in
+the generated-by comment line. The generated header is build output: it is git-ignored
+and regenerated on every change to the HTML.
 
 ### 2. Package the payload
 

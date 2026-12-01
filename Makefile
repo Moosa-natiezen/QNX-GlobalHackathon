@@ -23,13 +23,14 @@
 #   trivial import, so the Microsoft Store stub at ...\WindowsApps\python3
 #   ("Permission denied") is skipped instead of breaking the build. Override
 #   with:  make PYTHON=/path/to/python3     (make PYTHON= forces the fallback)
-#   With no working interpreter under a POSIX shell, build/pulse_ui_asset.h is
-#   written by an inline pure POSIX sh fallback (no python, od, wc or awk: the
-#   /usr/bin/sh in a Windows QNX toolchain lacks awk and wc, and its od rejects
-#   the GNU `-An -v -tx1` flags) and `make package` degrades to plain `tar -cf`
-#   with a warning, so neither goal fails on a Python-less host. cmd.exe has no
-#   sh: run make from Git Bash there (its /usr/bin/sh runs the fallback) or
-#   install Python.
+#   With no working interpreter, build/pulse_ui_asset.h is written by a tiny
+#   C99 helper (scripts/gen_ui_asset.c) compiled with the host C compiler
+#   (gcc/cc/clang), so the build needs no python, od, wc, awk, cmp or dd at
+#   all -- the /usr/bin/sh shipped with a Windows QNX toolchain lacks all of
+#   them. On Windows without a compiler, a PowerShell fallback
+#   (scripts/gen_ui_asset.ps1, using [IO.File]::ReadAllBytes) is used instead.
+#   `make package` still degrades to plain `tar -cf` with a warning, so neither
+#   goal fails on a Python-less host.
 #
 # WHICH SHELL RUNS THE RECIPES
 # GNU make on Windows runs sh.exe when it finds one in PATH (Git for Windows
@@ -106,6 +107,11 @@ define probe_python
 $(shell $(1) -c "import sys" $(PYTHON_PROBE_REDIRECT) && echo $(1))
 endef
 
+# $(call probe_host_cc,<candidate>) expands to <candidate> when it runs.
+define probe_host_cc
+$(shell $(1) --version $(PYTHON_PROBE_REDIRECT) && echo $(1))
+endef
+
 ifeq ($(origin PYTHON),undefined)
 PYTHON := $(strip $(call probe_python,py -3))
 ifeq ($(PYTHON),)
@@ -113,6 +119,20 @@ PYTHON := $(strip $(call probe_python,python3))
 endif
 ifeq ($(PYTHON),)
 PYTHON := $(strip $(call probe_python,python))
+endif
+endif
+
+# --- Host C compiler for the C99 UI helper (optional, probed) ---------------
+# Used when PYTHON is empty: scripts/gen_ui_asset.c is compiled on the host and
+# run to emit build/pulse_ui_asset.h. No Unix CLI tools are needed for this.
+# Probe gcc, then cc, then clang. Override with: make HOST_CC=/path/to/gcc
+ifeq ($(origin HOST_CC),undefined)
+HOST_CC := $(strip $(call probe_host_cc,gcc))
+ifeq ($(HOST_CC),)
+HOST_CC := $(strip $(call probe_host_cc,cc))
+endif
+ifeq ($(HOST_CC),)
+HOST_CC := $(strip $(call probe_host_cc,clang))
 endif
 endif
 
@@ -156,7 +176,8 @@ check-env:
 	$(info QNX_HOST   = $(QNX_HOST))
 	$(info QNX_TARGET = $(QNX_TARGET))
 	$(info CC         = $(CC))
-	$(info PYTHON     = $(if $(strip $(PYTHON)),$(PYTHON),none - pure POSIX sh fallback))
+	$(info PYTHON     = $(if $(strip $(PYTHON)),$(PYTHON),none - C99 helper fallback))
+	$(info HOST_CC    = $(if $(strip $(HOST_CC)),$(HOST_CC),none))
 	@$(CHECK_TOOL)
 
 $(TARGET): $(SRC) | $(BUILD_DIR)
@@ -168,77 +189,32 @@ $(TARGET): $(SRC) | $(BUILD_DIR)
 # or the generator changes; skipped if the bytes would be identical.
 #
 # With a working interpreter the Python helper writes the header. Without one,
-# the POSIX sh clone below writes the same bytes and the same length (as
-# sizeof - 1), so `make` still produces a buildable pulsed; only the comment
-# text and the one-byte-per-line layout differ. `make PYTHON=` forces this path.
+# scripts/gen_ui_asset.c is compiled with $(HOST_CC) (gcc, cc or clang) and
+# run to write the same bytes and the same length (as sizeof - 1), so `make`
+# still produces a buildable pulsed. `make PYTHON=` forces this path; the
+# resulting header differs only in its generated-by comment line.
 #
-# It needs neither python nor od/wc/awk: the /usr/bin/sh that ships with a
-# Windows QNX toolchain has no awk or wc, and its od rejects the GNU
-# `-An -v -tx1` flags. So the byte list comes from xxd or hexdump when one is
-# installed, and otherwise from a pure sh loop that reads 1 KiB at a time with
-# dd and formats each byte with the shell's own printf builtin. The length is
-# C's sizeof(PULSE_UI_HTML) - 1u, so nothing counts bytes at build time. It
-# also avoids cmp, which the same /usr/bin/sh does not ship either: the UI is
-# plain UTF-8 HTML, so the sh loop is entered directly instead of probing for
-# NUL bytes first. Each command stays on one physical line because make splits
-# a recipe at newlines.
+# This needs no python, od, wc, awk, cmp or dd at all: the /usr/bin/sh shipped
+# with a Windows QNX toolchain lacks every one of them. On a Windows host with
+# no C compiler, scripts/gen_ui_asset.ps1 (PowerShell, [IO.File]::ReadAllBytes)
+# is used instead. The length is C's sizeof(PULSE_UI_HTML) - 1u, so nothing
+# counts bytes at build time. Each command stays on one physical line because
+# make splits a recipe at newlines.
 ifeq ($(strip $(PYTHON)),)
-$(UI_HEADER): $(UI_HTML) $(GEN_UI) | $(BUILD_DIR)
+$(UI_HEADER): $(UI_HTML) scripts/gen_ui_asset.c scripts/gen_ui_asset.ps1 | $(BUILD_DIR)
 	@set -e; \
-	LC_ALL=C; export LC_ALL; \
-	in="$(UI_HTML)"; out="$(UI_HEADER)"; tmp="$$out.tmp"; \
+	in="$(UI_HTML)"; out="$(UI_HEADER)"; \
 	if [ ! -s "$$in" ]; then echo "error: cannot read $$in or it is empty" >&2; exit 1; fi; \
 	if ! tr -d '\r' < "$$in" | grep -qi '<html' || ! tr -d '\r' < "$$in" | grep -qi '</html>'; then \
 	  echo "error: $$in is not a complete HTML document" >&2; exit 1; \
 	fi; \
-	printf '%s\n' \
-	  "/* Generated by the Makefile POSIX sh fallback from $$in -- do not edit." \
-	  ' * Build output: git-ignored and regenerated by `make`. */' \
-	  '#ifndef PULSE_UI_ASSET_H' \
-	  '#define PULSE_UI_ASSET_H' \
-	  '' \
-	  '#include <stddef.h>' \
-	  '' \
-	  '/* Served verbatim as GET / by src/pulsed.c. PULSE_UI_HTML_LEN is the document' \
-	  ' * length in bytes: it excludes the trailing NUL sentinel, so the array can' \
-	  ' * also be used as a NUL-terminated C string. */' \
-	  'static const unsigned char PULSE_UI_HTML[] = {' > "$$tmp"; \
-	if command -v xxd >/dev/null 2>&1; then \
-	  xxd -p -c 1 "$$in" | sed 's/^/    0x/; s/$$/,/' >> "$$tmp"; \
-	elif command -v hexdump >/dev/null 2>&1; then \
-	  hexdump -v -e '1/1 "%02x\n"' "$$in" | sed 's/^/    0x/; s/$$/,/' >> "$$tmp"; \
+	if [ -n "$(HOST_CC)" ]; then \
+	  "$(HOST_CC)" -std=c99 -O2 -o "$$out.bin" scripts/gen_ui_asset.c && "$$out.bin" --input "$$in" --output "$$out"; \
+	  rm -f "$$out.bin"; \
+	elif [ "$(OS)" = "Windows_NT" ]; then \
+	  powershell -NoProfile -ExecutionPolicy Bypass -File scripts/gen_ui_asset.ps1 -HtmlPath "$$in" -HeaderPath "$$out"; \
 	else \
-	  off=0; \
-	  while :; do \
-	    chunk=$$(dd if="$$in" bs=1024 skip="$$off" count=1 2>/dev/null; printf Z); \
-	    chunk=$${chunk%Z}; \
-	    off=$$((off + 1)); \
-	    [ -n "$$chunk" ] || break; \
-	    while [ -n "$$chunk" ]; do \
-	      ch=$${chunk%"$${chunk#?}"}; \
-	      chunk=$${chunk#?}; \
-	      if [ "$$ch" = "'" ]; then printf '    0x27,\n'; \
-	      else printf '    0x%02x,\n' "'$$ch"; fi; \
-	    done; \
-	  done >> "$$tmp"; \
-	fi; \
-	printf '%s\n' \
-	  '    0x00' \
-	  '};' \
-	  '' \
-	  '/* sizeof() counts the trailing NUL; subtracting it gives the document byte' \
-	  ' * count without a build-time counter such as wc. */' \
-	  'static const size_t PULSE_UI_HTML_LEN = sizeof(PULSE_UI_HTML) - 1u;' \
-	  '' \
-	  '#endif /* PULSE_UI_ASSET_H */' >> "$$tmp"; \
-	count=$$(grep -cE '^    0x[0-9a-fA-F]{2},$$' "$$tmp" || true); \
-	case "$$count" in ''|0) echo "error: could not encode any bytes from $$in" >&2; rm -f "$$tmp"; exit 1;; esac; \
-	if [ -f "$$out" ] && command -v cmp >/dev/null 2>&1 && cmp -s "$$tmp" "$$out"; then \
-	  rm -f "$$tmp"; \
-	  echo "unchanged $$out ($$count bytes of HTML, POSIX sh fallback)"; \
-	else \
-	  mv "$$tmp" "$$out"; \
-	  echo "generated $$out ($$count bytes of HTML, POSIX sh fallback)"; \
+	  echo "error: no host C compiler (gcc/cc/clang) found and not on Windows_NT" >&2; exit 1; \
 	fi
 else
 $(UI_HEADER): $(UI_HTML) $(GEN_UI) | $(BUILD_DIR)
